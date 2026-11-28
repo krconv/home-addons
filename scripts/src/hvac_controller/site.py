@@ -76,6 +76,7 @@ class Limits:
     hp_fresh_min: float = 5.0       # compressor and power evidence older than this is unknown
     lockout_w: float = 500.0        # under this with a call and the compressor off is lockout evidence
     lockout_min: float = 10.0       # ... continuously, before the heat pump counts as locked out
+    lockout_notify_min: float = 30.0   # minutes of that evidence before the lockout notice
     override_clear: time = time(4, 0)  # a manual override is honored until it reverts or this time
 
 

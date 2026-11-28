@@ -34,7 +34,8 @@ def conditions(snap: Snapshot, mem: Mem, site: Site) -> list[Condition]:
         cold = f"coldest room {t.coldest:.1f} F" if isinstance(t, Reading) else "no reading"
         out.append(Condition(f"floor:{z}", 5.0, f"{z} near the floor", f"{z} {cold}; floor guard calling for heat"))
     if mem.lockout.get("state") == "locked":
-        out.append(Condition("lockout", 0.0, "Heat pump locked out",
+        lim = site.limits
+        out.append(Condition("lockout", max(0.0, lim.lockout_notify_min - lim.lockout_min), "Heat pump not heating",
                              f"East calling with the compressor off since {mem.lockout['since'][11:16]}; radiant carries the house"))
     need = _radiant_need(snap, mem, site)
     b = snap.boiler

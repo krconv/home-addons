@@ -70,10 +70,10 @@ def test_floor_risk_debounces_five_minutes_and_a_flap_inside_clear_does_not_reno
     assert again == [(5, "floor:WEST")]
 
 
-def test_lockout_notifies_on_the_tick_it_latches():
+def test_lockout_notifies_after_thirty_minutes_without_heat():
     mem = Mem(lockout={"state": "locked", "since": "2026-11-30T09:50:00"})
-    got, mem = ticks(lambda t: snap(now=t), 3, mem)
-    assert got == [(0, "lockout")]
+    got, mem = ticks(lambda t: snap(now=t), 25, mem)
+    assert got == [(20, "lockout")]
 
 
 def test_dead_room_sensors_notify_for_zones_that_have_them_only():
