@@ -83,6 +83,43 @@ class Prices:
 
 
 @dataclass(frozen=True)
+class PresenceObs:
+    """Occupancy evidence. A person is "home", "not_home" (any zone that isn't home), or None when
+    unknown or unavailable. CO2 is None unless fresh."""
+    persons: Mapping[str, Optional[str]]
+    co2_ppm: Optional[float] = None
+    co2_room: Optional[str] = None
+    erv_mode: Optional[str] = None
+    return_at: Optional[datetime] = None   # an explicit return time, when one is set and ahead
+
+
+@dataclass(frozen=True)
+class Presence:
+    """Who the band is for. Away only when every person is credibly away long enough and nothing
+    contradicts it; `return_at` is the only thing that brings comfort back early."""
+    away: bool
+    rule: str
+    why: str
+    return_at: Optional[datetime] = None
+
+
+@dataclass(frozen=True)
+class HourAhead:
+    t: datetime              # local, on the hour
+    temp_f: Optional[float]
+    sun_wm2: float           # shortwave, mean over the hour ending at t
+
+
+@dataclass(frozen=True)
+class Outlook:
+    """The next 24 hours of weather as the policy sees them: Open-Meteo when fresh, otherwise the
+    last 24 hours of outdoor temperature repeated with no sun."""
+    source: Literal["forecast", "no_forecast"]
+    why: str
+    hours: tuple[HourAhead, ...]
+
+
+@dataclass(frozen=True)
 class Snapshot:
     """Everything one decision needs, already validated by sense.read."""
     now: datetime
@@ -94,6 +131,7 @@ class Snapshot:
     boiler: BoilerObs
     prices: Prices
     outdoor_f: Optional[float] = None
+    presence: PresenceObs = field(default_factory=lambda: PresenceObs({}))
 
 
 @dataclass(frozen=True)
@@ -133,6 +171,7 @@ class Rule(str, Enum):
     PRIMARY = "policy.radiant_primary"
     ONE_AT_A_TIME = "policy.one_radiant_at_a_time"
     UNUSABLE = "policy.unusable"
+    SUN_AHEAD = "policy.sun_ahead"
     FLOOR = "guard.floor"
     HI_STOP = "guard.hi_stop"
     BLIND = "guard.blind"
@@ -171,6 +210,9 @@ class Mem:
     confirmed: list = field(default_factory=list)  # circuits seen at our wanted setpoint since the last clear
     override: dict = field(default_factory=dict)   # circuit -> {"since", "mode", "setpoint"}: hands off
     foreign: dict = field(default_factory=dict)    # dry: circuit -> {"mode", "setpoint"} no known writer uses
+    outdoor: dict = field(default_factory=dict)    # local hour iso -> outdoor F, the last 26 hours
+    presence: dict = field(default_factory=dict)   # {"away_since", "co2": [[iso, ppm]], "co2_key", "rule"}
+    outlook: Optional[str] = None                  # last outlook source, to journal transitions
 
     def to_json(self) -> dict:
         return dict(self.__dict__)

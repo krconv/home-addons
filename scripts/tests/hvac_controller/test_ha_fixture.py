@@ -58,3 +58,13 @@ def test_a_dry_tick_over_the_recording_flags_foreign_setpoints_and_the_boiler():
     assert later.status[1]["unusable"] == {c: "boiler off" for c in ("RAD_WEST", "RAD_FIRST", "RAD_BASEMENT")}
     assert later.status[0] == "rules (dry)"
     json.dumps(later.status[1])
+
+
+def test_presence_evidence_reads_from_the_recording():
+    s = sense.read(_states(), NOW, SITE)
+    assert s.presence.persons == {"person.kodey_converse": "home", "person.maddy_converse": "home"}
+    assert (s.presence.co2_ppm, s.presence.co2_room, s.presence.erv_mode) == (875.0, "Nook", "Medium")
+    assert s.presence.return_at is None   # input_datetime.hvac_return_time doesn't exist yet
+    out = control.step(s, Mem(), SITE, dry_run=True)
+    assert out.status[1]["presence"]["rule"] == "presence.person_home"
+    assert out.status[1]["outlook"]["source"] == "no_forecast" and len(out.status[1]["outlook"]["hours"]) == 24

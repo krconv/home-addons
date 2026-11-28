@@ -7,7 +7,7 @@ from datetime import time
 from typing import Mapping, Optional
 from zoneinfo import ZoneInfo
 
-from .types import CIRCUITS, FLOOR_F, ZONES, Circuit, TouBand, Zone
+from .types import CIRCUITS, FLOOR_F, ZONES, Band, Circuit, TouBand, Zone
 
 # A thermostat holds within its 0.5 deg F hysteresis of a whole-degree setpoint.
 HOLD_MARGIN_F = 1.0
@@ -69,6 +69,7 @@ class Limits:
     plausible_f: tuple[float, float] = (40.0, 95.0)
     confirm_min: float = 7.0        # live: don't resend a setpoint the thermostat hasn't polled yet
     max_sends_per_hour: int = 4
+    co2_fresh_min: float = 15.0     # the Airthings reports every 5 minutes
     hp_fresh_min: float = 5.0       # compressor and power evidence older than this is unknown
     lockout_w: float = 500.0        # under this with a call and the compressor off is lockout evidence
     lockout_min: float = 10.0       # ... continuously, before the heat pump counts as locked out
@@ -96,6 +97,40 @@ class Economics:
 
 
 @dataclass(frozen=True)
+class Tariff:
+    """Unitil's TOU schedule, only to project bands ahead; the current band always comes from the
+    sensor. Weekdays Mid-peak 06-15, On-peak 15-20, else Off-peak; weekends and holidays Off-peak."""
+    mid_start_h: int = 6
+    peak_start_h: int = 15
+    peak_end_h: int = 20
+
+
+@dataclass(frozen=True)
+class Anticipation:
+    """How the outlook moves the policy. Forecasts only start heat earlier or skip an optional
+    radiant start; guards run on measured temperatures after them."""
+    cold_ref_f: float = 35.0       # recovery leads are the policy's at or above this overnight low
+    lead_per_f: float = 0.05       # ... and grow 0.5 h per 10 F colder
+    lead_max_h: float = 1.5
+    low_window_h: float = 12.0     # the low is the coldest forecast hour this far ahead
+    sun_wm2: float = 300.0         # an hour this sunny counts toward a sunny spell
+    sun_hours: int = 2             # ... this many such hours
+    sun_window_h: float = 4.0      # ... within this far ahead skips optional radiant starts
+    sun_gap_f: float = 1.0         # ... unless the zone is at least this far under target
+
+
+@dataclass(frozen=True)
+class Occupancy:
+    away_after_min: float = 30.0   # every person credibly away this long
+    co2_window_min: float = 60.0
+    co2_min_span_min: float = 45.0  # the slope needs samples spanning this much of the window
+    co2_rise_ppm_h: float = 15.0   # a sustained rise this steep vetoes away; a person adds ~20
+    # Kodey hasn't picked an away band; the app shows this one as a default until he does.
+    away: Band = Band(65.0, 67.0)
+    away_default: bool = True
+
+
+@dataclass(frozen=True)
 class Site:
     thermostats: Mapping[Circuit, Thermostat]
     zones: Mapping[Zone, ZoneSensors]
@@ -111,6 +146,12 @@ class Site:
     boiler_ch: str
     rates: Mapping[TouBand, str]
     propane_price: str
+    persons: tuple[str, ...] = ()
+    co2: str = ""
+    erv_mode: str = ""
+    return_time: str = ""          # optional input_datetime; absent means no prewarm
+    # zone.home; a site constant so a forecast never needs Home Assistant to answer first.
+    location: tuple[float, float] = (43.2012, -71.6099)
     # What the live baseline (the hvac app) writes: heat at these setpoints, and East off on-peak
     # while West/First take East's target + 1. Anything else seen in dry run is someone else's.
     baseline_setpoints: frozenset[int] = frozenset({64, 65, 66, 68, 69, 70})
@@ -120,6 +161,9 @@ class Site:
     limits: Limits = field(default_factory=Limits)
     boiler: Boiler = Boiler()
     economics: Economics = Economics()
+    tariff: Tariff = Tariff()
+    anticipation: Anticipation = Anticipation()
+    occupancy: Occupancy = Occupancy()
 
     def validate(self) -> None:
         if set(self.thermostats) != set(CIRCUITS) or set(self.zones) != set(ZONES):
@@ -137,7 +181,7 @@ class Site:
         return frozenset({t.entity for t in self.thermostats.values()} | rooms | {
             self.enabled, self.tou_band, self.airthings_temp, self.airthings_location, self.outdoor,
             self.hp_compressor, self.hp_power, self.boiler_power, self.boiler_ch, self.propane_price,
-            *self.rates.values()})
+            *self.rates.values(), *self.persons, self.co2, self.erv_mode, self.return_time} - {""})
 
 
 SITE = Site(
@@ -171,4 +215,8 @@ SITE = Site(
     rates={"Off-peak": "input_number.unitil_off_peak_rate", "Mid-peak": "input_number.unitil_mid_peak_rate",
            "On-peak": "input_number.unitil_on_peak_rate"},
     propane_price="input_number.propane_price",
+    persons=("person.kodey_converse", "person.maddy_converse"),
+    co2="sensor.dining_room_carbon_dioxide",
+    erv_mode="select.attic_erv_mode",
+    return_time="input_datetime.hvac_return_time",
 )

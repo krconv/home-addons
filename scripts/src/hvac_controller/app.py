@@ -1,5 +1,7 @@
 """ControllerApp: the controller's only Home Assistant boundary. Tick every 60 s:
 read every state once, sense.read, control.step, send (live only), persist, journal, status.
+The Open-Meteo forecast is fetched beside the tick on its own worker; a tick takes whatever
+forecast is already in hand.
 
 Dry run is structural: the app is built with a Reader and a StatusPublisher for its own entity,
 and no Sender. Nothing it holds can call a service.
@@ -11,13 +13,15 @@ import json
 import logging
 import os
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from typing import Awaitable, Callable, Optional, Protocol
 
 from . import control, sense
+from .forecast import Fetch, OpenMeteo, http_fetch
 from .site import SITE, Site
-from .types import Mem, Step, Switch
+from .types import Band, Mem, Step, Switch
 
 TICK_S = 60
 TICK_TIMEOUT_S = 45
@@ -114,11 +118,20 @@ def local_now() -> datetime:
 class ControllerApp:
     def __init__(self, logger: logging.Logger, addon_config: dict, app_config: dict,
                  http: Optional[Http] = None, clock: Callable[[], datetime] = local_now,
-                 state_dir: str = STATE_DIR, site: Site = SITE):
+                 state_dir: str = STATE_DIR, site: Site = SITE, forecast_fetch: Optional[Fetch] = None,
+                 forecast_pool: Optional[Executor] = None):
+        """Production passes no `http`: REST to Home Assistant and Open-Meteo over the network.
+        A caller that injects `http` gets a forecast only if it injects `forecast_fetch` too."""
         opts = addon_config.get("hvac_controller") or {}
+        if opts.get("away_lo") is not None or opts.get("away_hi") is not None:
+            cur = site.occupancy.away
+            away = Band(float(opts.get("away_lo", cur.lo)), float(opts.get("away_hi", cur.hi)))
+            site = replace(site, occupancy=replace(site.occupancy, away=away, away_default=False))
         site.validate()
         self.logger, self.clock, self.site = logger, clock, site
         self.dry_run = bool(opts.get("dry_run", True))
+        if forecast_fetch is None and http is None:
+            forecast_fetch = http_fetch
         http = http if http is not None else RestHttp.from_env()
         self.reader = Reader(http.get)
         self.publisher = StatusPublisher(http.post, site.status)
@@ -126,6 +139,10 @@ class ControllerApp:
         self.state_dir = os.path.join(state_dir, "shadow" if self.dry_run else "live")
         self.mem_path = os.path.join(self.state_dir, "mem.json")
         self.log_path = os.path.join(self.state_dir, "journal.jsonl")
+        os.makedirs(self.state_dir, exist_ok=True)
+        self.forecaster = None if forecast_fetch is None else OpenMeteo(
+            os.path.join(self.state_dir, "forecast.json"), *site.location, site.tz, fetch=forecast_fetch,
+            pool=forecast_pool, log=logger.warning)
         self.mem = Mem()
         self._task: Optional[asyncio.Task] = None
         self._step = "idle"
@@ -169,7 +186,8 @@ class ControllerApp:
         self._step = "read"
         snap = sense.read(await self.reader.states(), now, self.site)
         self._step = "decide"
-        out = control.step(snap, self.mem, self.site, self.dry_run, honor_kill=not self.dry_run)
+        fc = self.forecaster.poll(now) if self.forecaster is not None else None
+        out = control.step(snap, self.mem, self.site, self.dry_run, honor_kill=not self.dry_run, fc=fc)
         if self.sender is not None:
             self._step = "send"
             for s in out.switches:
@@ -182,7 +200,9 @@ class ControllerApp:
         self._journal(snap, out)
         self._step = "status"
         state, attrs = out.status
-        await self.publisher.publish(state, {**attrs, "tick": now.isoformat(timespec="seconds")})
+        fetch = {"fetch_error": self.forecaster.error if self.forecaster else "no forecast source"}
+        await self.publisher.publish(state, {**attrs, "outlook": {**attrs["outlook"], **fetch},
+                                             "tick": now.isoformat(timespec="seconds")})
         self._step = "idle"
 
     def _save(self) -> None:

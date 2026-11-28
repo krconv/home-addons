@@ -2,6 +2,11 @@
 
 The sim owns its physics, its room truth and its checks. From the controller it imports only the
 app class, to construct it the way AppManager does; no limit, setpoint or rule is borrowed.
+
+Day 3 adds what the controller can't see directly: a true weather (the fixture plus an optional
+cold front), the forecast Open-Meteo would deliver about it (error growing with lead, a late
+front, outages, garbage), and an occupancy agenda (people and a pet) that drives the person
+entities through GPS lag and flaps and a well-mixed CO2 balance.
 """
 from __future__ import annotations
 
@@ -10,9 +15,11 @@ import copy
 import json
 import logging
 import os
+import random
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Optional
 
 from src.hvac_controller.app import ControllerApp
 from tests.hvac.sim import engine as hvac_engine
@@ -49,6 +56,44 @@ PROPANE_GAL, PROPANE_BTU_GAL, BOILER_EFF, BOILER_KW = 3.83, 91_500.0, 0.92, 0.3
 CH_COMMISSIONED = 110.3
 BOILER_CH = "number.boiler_heating_setpoint"
 LOGGER = logging.getLogger("sim.hvac_controller")
+PERSONS = ("person.kodey_converse", "person.maddy_converse")
+RETURN_TIME = "input_datetime.hvac_return_time"
+CO2 = "sensor.dining_room_carbon_dioxide"
+# CO2 balance (CONTEXT "CO2 leakage test", "CO2 two-level ERV test"): CO2-mixed volume, ERV Medium
+# plus infiltration, outdoor ppm; a resting adult ~0.3 L/min, a dog ~0.1.
+CO2_VOLUME_M3, CO2_FLOW_M3_MIN, CO2_OUT = 32_650 * 0.0283, (65.5 + 10) * 0.0283, 425.0
+PERSON_LPM = 0.3
+# What the sim calls comfort: the comfort hours, with someone home, every living zone's true
+# eye-level mean within 1 F of 68.
+COMFORT_F, COMFORT_HOURS, LIVING = 67.0, ((5, 30), (21, 0)), ("EAST", "WEST", "FIRST")
+
+
+@dataclass
+class Front:
+    at_h: float           # hours in when the true front starts
+    drop_f: float
+    ramp_h: float = 3.0
+
+
+@dataclass
+class Feed:
+    """What Open-Meteo delivers, relative to the sim's truth."""
+    bias_f_per_h: float = -0.03     # delivered minus true temperature, per hour of lead
+    noise_f: float = 0.4            # ... plus noise this big at 1 h, growing with the square root of lead
+    sun_error: float = 0.3          # fractional sun error at 24 h lead
+    sun_scale: float = 1.0          # 0: a forecast that misses a sunny day entirely
+    front_late_h: float = 0.0       # the delivered front arrives this much later than the true one
+    outage: tuple = ()              # (from_h, to_h): the fetch times out
+    garbage: tuple = ()             # (from_h, to_h): the payload comes back in Celsius
+
+
+@dataclass
+class Agenda:
+    away: list = field(default_factory=list)    # (person, from_h, to_h): truly away
+    flaps: list = field(default_factory=list)   # (person, at_h, minutes): the phone reads the opposite
+    gps_lag_min: float = 6.0
+    return_h: Optional[float] = None            # input_datetime.hvac_return_time, hours in
+    pet_lpm: float = 0.1                        # the dog stays home
 
 
 @dataclass
@@ -67,6 +112,10 @@ class CtlScenario:
     holidays: tuple = ()               # dates the TOU band reads Off-peak all day
     lockout: Optional[tuple] = None    # (hours in, hours in to a service repair or None): compressor locked out
     boiler_reboot_h: Optional[float] = None   # hours in: power cycle, CH setpoint boots to 99.5
+    front: Optional[Front] = None
+    feed: Optional[Feed] = None        # None: no forecast source at all (day 2)
+    agenda: Agenda = field(default_factory=Agenda)
+    app: Callable = ControllerApp      # what to construct; a day-2 build for comparisons
 
 
 @dataclass
@@ -123,15 +172,90 @@ def zone_min(rooms: dict) -> dict:
     return out
 
 
+def true_weather(sc: CtlScenario):
+    w = Weather(sc.temp_offset)
+
+    def weather(t, late_h: float = 0.0):
+        to, wind, ghi = w.at(t - WEATHER_SHIFT)
+        if sc.front:
+            x = ((t - sc.start).total_seconds() / 3600 - sc.front.at_h - late_h) / sc.front.ramp_h
+            to -= sc.front.drop_f * min(1.0, max(0.0, x))
+        return to, wind, ghi
+    return weather
+
+
+def hours_in(sc: CtlScenario, t: datetime) -> float:
+    return (t - sc.start).total_seconds() / 3600
+
+
+def open_meteo(sc: CtlScenario, weather, clock) -> Callable[[str, float], dict]:
+    """The Open-Meteo endpoint as the sim sees it: the truth, seen through the feed's errors."""
+    feed = sc.feed
+
+    def fetch(url: str, timeout: float) -> dict:
+        assert url.startswith("https://api.open-meteo.com/v1/forecast?") and "timezone=GMT" in url, url
+        now = clock()
+        h = hours_in(sc, now)
+        if feed.outage and feed.outage[0] <= h < feed.outage[1]:
+            raise TimeoutError("timed out")
+        rnd = random.Random(int(now.timestamp()) ^ sc.seed)
+        top = now.replace(minute=0, second=0, microsecond=0)
+        rows = {"time": [], "temperature_2m": [], "shortwave_radiation": [], "direct_radiation": []}
+        sun_bias = rnd.uniform(-1, 1)
+        for k in range(-2, 48):
+            t = top + timedelta(hours=k)
+            lead = max(0, k)
+            to, _, ghi = weather(t, feed.front_late_h)
+            to += feed.bias_f_per_h * lead + rnd.gauss(0, feed.noise_f) * lead ** 0.5
+            sun = max(0.0, ghi * feed.sun_scale * (1 + feed.sun_error * sun_bias * lead / 24))
+            rows["time"].append(t.replace(tzinfo=fake_ha.TZ).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M"))
+            rows["temperature_2m"].append(round(to, 1))
+            rows["shortwave_radiation"].append(round(sun, 1))
+            rows["direct_radiation"].append(round(sun * 0.8, 1))
+        garbage = feed.garbage and feed.garbage[0] <= h < feed.garbage[1]
+        return {"utc_offset_seconds": 0, "timezone": "GMT", "hourly": rows,
+                "hourly_units": {"time": "iso8601", "temperature_2m": "°C" if garbage else "°F",
+                                 "shortwave_radiation": "W/m²", "direct_radiation": "W/m²"}}
+    return fetch
+
+
+class Inline:
+    """Runs the forecast fetch at once, so a sim run is deterministic."""
+
+    def submit(self, fn, *a):
+        fut = Future()
+        try:
+            fut.set_result(fn(*a))
+        except Exception as e:
+            fut.set_exception(e)
+        return fut
+
+
+def truly_home(sc: CtlScenario, person: str, t: datetime) -> bool:
+    h = hours_in(sc, t)
+    return not any(p == person and a <= h < b for p, a, b in sc.agenda.away)
+
+
+def phone(sc: CtlScenario, person: str, t: datetime) -> str:
+    """The person entity: the truth GPS-lagged, flipped during a flap."""
+    ag, h = sc.agenda, hours_in(sc, t)
+    home = truly_home(sc, person, t - timedelta(minutes=ag.gps_lag_min))
+    if any(p == person and a <= h < a + m / 60 for p, a, m in ag.flaps):
+        home = not home
+    return "home" if home else "not_home"
+
+
+def occupied(sc: CtlScenario, t: datetime) -> bool:
+    return any(truly_home(sc, p, t) for p in PERSONS)
+
+
 def simulate(sc: CtlScenario, out_dir: str) -> Result:
     os.makedirs(out_dir, exist_ok=True)
     end = sc.start + timedelta(hours=sc.hours)
     base = Scenario(sc.name, params=sc.params, temp_offset=sc.temp_offset, seed=sc.seed, start=sc.start,
                     end=end, away=[], plots=False, dry_run=False)
-    w = Weather(sc.temp_offset)
-
-    def weather(t):
-        return w.at(t - WEATHER_SHIFT)
+    weather = true_weather(sc)
+    co2 = [700.0]
 
     house = House(p=sc.params)
     house.dhw = base.dhw_draws()
@@ -151,10 +275,15 @@ def simulate(sc: CtlScenario, out_dir: str) -> Result:
     def sensors(t):
         to = weather(t)[0]
         world.set("sensor.weather_station_temperature", round(to, 1))
-        for p in ("person.kodey_converse", "person.maddy_converse"):
-            world.set(p, "home")
+        people = sum(truly_home(sc, p, t) for p in PERSONS)
+        gen = (people * PERSON_LPM + sc.agenda.pet_lpm) / 1000
+        co2[0] += (gen / CO2_VOLUME_M3 * 1e6 - CO2_FLOW_M3_MIN / CO2_VOLUME_M3 * (co2[0] - CO2_OUT))
+        for p in PERSONS:
+            world.set(p, phone(sc, p, t))
+        if sc.agenda.return_h is not None:
+            world.set(RETURN_TIME, (sc.start + timedelta(hours=sc.agenda.return_h)).strftime("%Y-%m-%d %H:%M:%S"))
         world.set("binary_sensor.heat_pump_compressor", "on" if house.compressor else "off")
-        world.set("sensor.dining_room_carbon_dioxide", 700)
+        world.set(CO2, round(co2[0]))
         world.set("sensor.unitil_time_of_use_band", tou_band(t, sc.holidays))
         world.set("sensor.home_power_monitor_heat_pump_power", round(house.hp_kw * 1000 + 5, 1))
         world.set("switch.boiler_power", "on" if house.boiler_power else "off")
@@ -172,8 +301,10 @@ def simulate(sc: CtlScenario, out_dir: str) -> Result:
     world.poll_thermostats(force=True)
     loop = asyncio.new_event_loop()
     http = FakeHttp(world, dry_run_spy=sc.mode == "shadow")
-    ctl = ControllerApp(LOGGER, {"hvac_controller": {"dry_run": sc.mode == "shadow"}}, {"name": "hvac_controller"},
-                        http=http, clock=lambda: world.now, state_dir=out_dir)
+    feed = {} if sc.feed is None else {"forecast_fetch": open_meteo(sc, weather, lambda: world.now),
+                                       "forecast_pool": Inline()}
+    ctl = sc.app(LOGGER, {"hvac_controller": {"dry_run": sc.mode == "shadow"}}, {"name": "hvac_controller"},
+                 http=http, clock=lambda: world.now, state_dir=out_dir, **feed)
     ctl.load()
     hvac = None
     if sc.mode == "shadow":
@@ -198,7 +329,7 @@ def simulate(sc: CtlScenario, out_dir: str) -> Result:
             loop.run_until_complete(ctl.tick())
         except AssertionError:
             pass  # recorded by the spy
-        rows.append(_row(t, world, house, tou_band(t, sc.holidays)))
+        rows.append({**_row(t, world, house, tou_band(t, sc.holidays)), "occupied": occupied(sc, t), "co2": co2[0]})
         if t in fork_at:
             forks.append((t, freeze(copy.deepcopy(house), weather, t, sc.freeze_h)))
         t += timedelta(minutes=1)
@@ -227,10 +358,7 @@ def capacity_min(sc: CtlScenario) -> dict:
     """True room minimum per zone with every heated thermostat calling at the top of the range:
     what the plant can do at best. A zone under the floor here is a capacity limit, not a control fault.
     A scenario with a lockout gets the radiant-only plant from the start."""
-    w = Weather(sc.temp_offset)
-
-    def weather(t):
-        return w.at(t - WEATHER_SHIFT)
+    weather = true_weather(sc)
 
     house = House(p=sc.params)
     _warm_up(house, weather, sc.start)
@@ -323,3 +451,17 @@ def standing_problems(rows: list) -> list:
                 out.append(f"{x['t']} {z} {mode} {sp}")
     return out
 
+
+
+def living_mean(rooms: dict) -> dict:
+    by = {}
+    for r, v in rooms.items():
+        by.setdefault(ROOMS[r][0], []).append(v)
+    return {z: sum(v) / len(v) for z, v in by.items() if z in LIVING}
+
+
+def comfort_missed(rows: list, settle_min: int = 60) -> int:
+    """Minutes in comfort hours, someone truly home, with a living zone's true mean under COMFORT_F."""
+    (h0, m0), (h1, m1) = COMFORT_HOURS
+    return sum(1 for x in rows[settle_min:] if x["occupied"] and (h0, m0) <= (x["t"].hour, x["t"].minute) < (h1, m1)
+               and min(living_mean(x["rooms"]).values()) < COMFORT_F)
