@@ -1,8 +1,8 @@
-"""Cost per delivered MMBTU per source, the only economic quantity. Pure."""
+"""Cost per delivered MMBTU per source, for status only, and the TOU band ahead. Pure."""
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal, Mapping, Optional
+from typing import Literal, Optional
 
 from .site import Economics, Tariff
 from .types import Outlook, Prices, TouBand
@@ -18,18 +18,6 @@ def table(prices: Prices, econ: Economics) -> dict[TouBand, dict[Source, float]]
     return {band: {"HP": round(rate * KWH_PER_MMBTU / econ.cop, 2),
                    "RADIANT": round(propane + rate * econ.boiler_kwh_mmbtu, 2)}
             for band, rate in prices.kwh.items()}
-
-
-def choose(costs: Optional[Mapping[Source, float]], running: Source, margin: float) -> tuple[Source, str]:
-    """The cheaper source, except that the running one keeps a near-tie: the other must be cheaper
-    by `margin`. No costs means no economic switching."""
-    if costs is None:
-        return running, f"no electric rate: no economic switching, {running} keeps it"
-    other: Source = "RADIANT" if running == "HP" else "HP"
-    vs = f"{other} ${costs[other]:.0f} vs {running} ${costs[running]:.0f}/MMBTU"
-    if costs[other] < costs[running] * (1 - margin):
-        return other, vs
-    return running, f"{vs}: {running} keeps it"
 
 
 def scheduled(t: datetime, tariff: Tariff) -> TouBand:

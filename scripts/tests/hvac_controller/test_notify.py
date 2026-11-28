@@ -35,6 +35,13 @@ def test_an_85_f_test_relay_with_the_boiler_off_is_not_needed_heat():
     assert got == []
 
 
+def test_a_floor_zone_the_heat_pump_is_lifting_is_not_needed_radiant():
+    got, _ = ticks(lambda t: snap(now=t, boiler=OFF, temps={"EAST": reading(67.0, coldest=64.9)}), 50)
+    assert (5, "floor:EAST") in got and "boiler" not in [k for _, k in got]
+    got, _ = ticks(lambda t: snap(now=t, boiler=OFF, temps={"BASEMENT": reading(64.9)}), 50)
+    assert (30, "boiler") in got
+
+
 def test_needed_radiant_with_no_burner_notifies_once_after_30_minutes():
     got, mem = ticks(lambda t: calling(snap(now=t, boiler=NO_FLAME)), 120)
     assert got == [(30, "boiler")]
@@ -63,10 +70,10 @@ def test_floor_risk_debounces_five_minutes_and_a_flap_inside_clear_does_not_reno
     assert again == [(5, "floor:WEST")]
 
 
-def test_lockout_notifies_on_the_tick_it_latches():
+def test_lockout_notifies_after_thirty_minutes_without_heat():
     mem = Mem(lockout={"state": "locked", "since": "2026-11-30T09:50:00"})
-    got, mem = ticks(lambda t: snap(now=t), 3, mem)
-    assert got == [(0, "lockout")]
+    got, mem = ticks(lambda t: snap(now=t), 25, mem)
+    assert got == [(20, "lockout")]
 
 
 def test_dead_room_sensors_notify_for_zones_that_have_them_only():

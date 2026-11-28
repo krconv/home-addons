@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from typing import Mapping, Optional
 
 from .site import MAX_CALL_F, Site
-from .types import RADIANT, SERVES, Mem, Notice, Reading, Snapshot, Tier
+from .types import RADIANT, Mem, Notice, Reading, Snapshot, Tier
 
 CLEAR_MIN = 30.0
 
@@ -34,7 +34,8 @@ def conditions(snap: Snapshot, mem: Mem, site: Site) -> list[Condition]:
         cold = f"coldest room {t.coldest:.1f} F" if isinstance(t, Reading) else "no reading"
         out.append(Condition(f"floor:{z}", 5.0, f"{z} near the floor", f"{z} {cold}; floor guard calling for heat"))
     if mem.lockout.get("state") == "locked":
-        out.append(Condition("lockout", 0.0, "Heat pump locked out",
+        lim = site.limits
+        out.append(Condition("lockout", max(0.0, lim.lockout_notify_min - lim.lockout_min), "Heat pump not heating",
                              f"East calling with the compressor off since {mem.lockout['since'][11:16]}; radiant carries the house"))
     need = _radiant_need(snap, mem, site)
     b = snap.boiler
@@ -52,12 +53,13 @@ def conditions(snap: Snapshot, mem: Mem, site: Site) -> list[Condition]:
 
 def _radiant_need(snap: Snapshot, mem: Mem, site: Site) -> Optional[str]:
     """A radiant thermostat calling at a setpoint the controller or baseline would use (not an
-    85 F test relay), or a floor-guard zone a radiant circuit serves."""
+    85 F test relay), or a floor-guard zone radiant is heating: the basement, or a heat-pump zone
+    radiant is backing up."""
     calling = [c for c in RADIANT if snap.tstats[c].action == "heating"
                and snap.tstats[c].setpoint is not None and snap.tstats[c].setpoint <= MAX_CALL_F]
     if calling:
         return f"{', '.join(calling)} calling"
-    floor = [z for z in mem.floor if any(z in SERVES[c] for c in RADIANT)]
+    floor = [z for z in mem.floor if mem.backup.get(z, {"on": True})["on"]]
     return f"floor guard on {', '.join(floor)}" if floor else None
 
 

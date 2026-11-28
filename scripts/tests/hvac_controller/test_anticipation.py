@@ -46,26 +46,10 @@ def test_no_forecast_repeats_yesterday_and_still_leads_on_a_cold_one():
     stale = fc(t - timedelta(hours=4), sun=lambda h: 600.0)
     out = run(s, mem, fc=stale)
     o = out.status[1]["outlook"]
-    assert o["source"] == "no_forecast" and "4.0 h old" in o["why"] and o["sun_ahead"] is None
+    assert o["source"] == "no_forecast" and "4.0 h old" in o["why"]
     assert o["low_f"] == 8.0 and out.wants["HP"].on
     assert [e["source"] for e in out.events if e["kind"] == "forecast"] == ["no_forecast"]
     assert not [e for e in run(s, out.mem, fc=stale).events if e["kind"] == "forecast"]
-
-
-def test_sun_ahead_skips_a_small_radiant_start_but_not_a_large_one_or_the_floor():
-    t = datetime(2026, 12, 1, 8, 0)
-    sunny = fc(t, sun=lambda h: 450.0 if 10 <= h.hour <= 14 else 0.0)
-    # Backup target is 68.3 - 2 = 66.3; FIRST 65.8 is 0.5 under it.
-    s = replace(snap(now=t, temps={"FIRST": reading(65.8, coldest=65.5), "EAST": reading(69), "WEST": reading(69)}),
-                presence=HOME)
-    assert run(s).wants["RAD_FIRST"].rule is Rule.BACKUP
-    held = run(s, fc=sunny)
-    assert held.wants["RAD_FIRST"].rule is Rule.SUN_AHEAD and not held.wants["RAD_FIRST"].on
-    assert "sun" in held.wants["RAD_FIRST"].why and held.status[1]["outlook"]["sun_ahead"]
-    far = replace(s, temps={**s.temps, "FIRST": reading(64.9, coldest=65.5)})
-    assert run(far, fc=sunny).wants["RAD_FIRST"].rule is Rule.BACKUP
-    cold = replace(s, temps={**s.temps, "FIRST": reading(65.8, coldest=64.9)})
-    assert run(cold, fc=sunny).wants["RAD_FIRST"].rule is Rule.FLOOR
 
 
 def _away_mem(t):
@@ -115,20 +99,21 @@ def test_forecast_and_presence_never_take_a_band_under_the_floor_or_quiet_the_fl
                  for z in ZONES}
         weather = rnd.choice((None, fc(t, temp=rnd.uniform(-30, 60), sun=lambda h: rnd.uniform(0, 900)),
                               fc(t - timedelta(hours=5))))
-        policy = rnd.choice((Policy(), Policy(recover_h=0.0, radiant_lead_h=0.0, basement_recover_h=0.0)))
+        policy = rnd.choice((Policy(), Policy(recover_h=0.0)))
         s = replace(snap(now=t, temps=temps, tou=cost.scheduled(t, SITE.tariff)), presence=obs)
         out = control.step(s, mem, SITE, dry_run=True, policy=policy, fc=weather)
         mem = out.mem
         band = out.status[1]["band"]
         assert band["lo"] >= FLOOR_F + 1 and band["hi"] >= band["lo"] + 1
         for c in CIRCUITS:
-            cold = [z for z in SERVES[c] if isinstance(temps[z], Reading) and temps[z].coldest <= FLOOR_F + 1]
+            cold = [z for z in SERVES[c] if isinstance(temps[z], Reading) and temps[z].coldest <= FLOOR_F + 1
+                    and (c == "HP" or out.mem.backup.get(z, {"on": True})["on"])]
             if cold:
                 assert out.wants[c].on and out.wants[c].rule is Rule.FLOOR, (t, c, out.wants[c])
         json.dumps(out.status[1])
         st = out.status[1]
-        seen.add((st["presence"]["state"], st["outlook"]["source"], bool(st["outlook"]["sun_ahead"])))
-    assert len(seen) >= 5, seen
+        seen.add((st["presence"]["state"], st["outlook"]["source"]))
+    assert len(seen) == 4, seen
 
 
 def test_a_return_inside_on_peak_brings_comfort_at_the_peak_start():

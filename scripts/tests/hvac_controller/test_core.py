@@ -5,7 +5,7 @@ import pytest
 
 from src.hvac_controller import control, sense
 from src.hvac_controller.site import SITE, Site, Thermostat
-from src.hvac_controller.types import (CIRCUITS, ZONES, Band, Blind, BoilerObs, HeatPumpObs, Mem, Policy, Prices,
+from src.hvac_controller.types import (CIRCUITS, ZONES, Band, Blind, BoilerObs, HeatPumpObs, Mem, Prices,
                                        Reading, Rule, Snapshot, Tier, TstatObs)
 
 DAY = datetime(2026, 11, 30, 10, 0)  # Monday, Mid-peak
@@ -13,6 +13,7 @@ NIGHT = datetime(2026, 11, 30, 2, 0)
 RATES = {"Off-peak": 0.18188, "Mid-peak": 0.18887, "On-peak": 0.60857}
 PRICES = Prices(RATES, 3.83, propane_default=True)
 HP_IDLE = HeatPumpObs(compressor=False, power_w=5.0)
+HP_RUNNING = HeatPumpObs(compressor=True, power_w=3000.0)
 BOILER_ON = BoilerObs(power=True, ch_f=110.3)
 
 
@@ -64,23 +65,70 @@ def test_cold_zone_calls_the_heat_pump_and_names_the_rule():
 
 
 def test_floor_dominates_on_peak_and_hi_stop():
-    # On-peak with radiant primary policy and EAST hot: FIRST's coldest room at 64.8 still turns on
-    # every circuit that serves FIRST.
+    # On-peak with EAST hot: FIRST's coldest room at 64.8 still calls the heat pump.
     s = snap(now=datetime(2026, 11, 30, 16, 0), tou="On-peak",
              temps={"FIRST": reading(66.5, coldest=64.8), "EAST": reading(71.5)})
-    out = run(s, policy=Policy(peak_primary="RADIANT"))
+    out = run(s)
     assert out.wants["HP"].rule is Rule.FLOOR and out.wants["HP"].on
-    assert out.wants["RAD_FIRST"].rule is Rule.FLOOR and out.wants["RAD_FIRST"].on
+    assert out.wants["RAD_FIRST"].rule is Rule.HP_CARRIES and not out.wants["RAD_FIRST"].on
     bounded(out)
+
+
+def test_radiant_backs_up_a_heat_pump_that_cannot_lift_a_floor_zone():
+    stuck = {"FIRST": reading(66.5, coldest=64.8)}
+    out, mem = None, Mem()
+    for m in range(0, 60, 5):
+        out = run(snap(now=DAY + timedelta(minutes=m), temps=stuck, hp=HP_RUNNING), mem)
+        mem = out.mem
+        assert out.wants["HP"].rule is Rule.FLOOR and not out.wants["RAD_FIRST"].on, m
+    idle = run(snap(now=DAY + timedelta(minutes=60), temps=stuck), mem)
+    assert not idle.wants["RAD_FIRST"].on                   # compressor off: not the heat pump falling short
+    out = run(snap(now=DAY + timedelta(minutes=61), temps=stuck, hp=HP_RUNNING), idle.mem)
+    assert out.wants["RAD_FIRST"].rule is Rule.FLOOR and out.wants["RAD_FIRST"].on
+    assert not out.wants["RAD_WEST"].on and out.status[1]["radiant_backup"]["FIRST"]["on"]
+    rising = run(snap(now=DAY + timedelta(minutes=75), temps={"FIRST": reading(66.5, coldest=65.6)}), out.mem)
+    assert rising.wants["RAD_FIRST"].on                     # on until the zone releases
+    released = run(snap(now=DAY + timedelta(minutes=90), temps={"FIRST": reading(67.0, coldest=66.0)}), rising.mem)
+    assert not released.wants["RAD_FIRST"].on and released.mem.backup == {}
+
+
+def test_a_heat_pump_making_progress_keeps_radiant_off():
+    out, mem = None, Mem()
+    for m, coldest in ((0, 64.9), (30, 65.2), (60, 65.4), (90, 65.8)):
+        out = run(snap(now=DAY + timedelta(minutes=m), temps={"EAST": reading(67.0, coldest=coldest)},
+                       hp=HP_RUNNING), mem)
+        mem = out.mem
+        assert out.wants["HP"].rule is Rule.FLOOR and not out.wants["RAD_WEST"].on, m
+
+
+def test_a_blocked_heat_pump_gets_radiant_on_a_floor_zone_at_once():
+    s = snap(temps={"WEST": reading(65.0)}, available=True)
+    s = replace(s, tstats={**s.tstats, "HP": TstatObs(False)})
+    out = run(s)
+    assert out.wants["RAD_WEST"].rule is Rule.FLOOR and out.wants["RAD_WEST"].on
+
+
+def test_basement_holds_65_with_a_small_swing():
+    def basement(m, v, mem):
+        return run(snap(now=NIGHT + timedelta(minutes=m), temps={"BASEMENT": reading(v)}), mem)
+    assert basement(0, 65.5, Mem()).wants["RAD_BASEMENT"].rule is Rule.SATISFIED
+    on = basement(0, 65.2, Mem())
+    assert on.wants["RAD_BASEMENT"].rule is Rule.CALL and on.wants["RAD_BASEMENT"].on
+    still = basement(30, 65.7, on.mem)
+    assert still.wants["RAD_BASEMENT"].on                   # runs to 65.3 + 0.5
+    done = basement(45, 65.8, still.mem)
+    assert not done.wants["RAD_BASEMENT"].on
+    for t in (DAY, NIGHT):
+        assert run(snap(now=t, temps={"BASEMENT": reading(66.0)})).wants["RAD_BASEMENT"].rule is Rule.SATISFIED
 
 
 def test_floor_guard_has_hysteresis():
     out = run(snap(temps={"WEST": reading(65.0)}))
-    assert out.wants["RAD_WEST"].rule is Rule.FLOOR
+    assert out.wants["HP"].rule is Rule.FLOOR
     out2 = run(snap(now=DAY + timedelta(minutes=1), temps={"WEST": reading(65.5)}), out.mem)
-    assert out2.wants["RAD_WEST"].rule is Rule.FLOOR
+    assert out2.wants["HP"].rule is Rule.FLOOR
     out3 = run(snap(now=DAY + timedelta(minutes=2), temps={"WEST": reading(66.0)}), out2.mem)
-    assert out3.wants["RAD_WEST"].rule is not Rule.FLOOR
+    assert out3.wants["HP"].rule is not Rule.FLOOR
 
 
 def test_hi_stop_turns_a_circuit_off():
@@ -135,13 +183,11 @@ def test_unavailable_thermostats_make_circuits_unusable_but_setpoints_stay_bound
 @pytest.mark.parametrize("t", [63.0, 65.0, 67.0, 69.0, 71.5])
 @pytest.mark.parametrize("tou", ["Off-peak", "Mid-peak", "On-peak", None])
 def test_bounded_setpoints_in_every_branch(hour, t, tou):
-    for policy in (Policy(), Policy(peak_primary="RADIANT")):
-        for dry in (True, False):
-            out = run(snap(now=DAY.replace(hour=hour), tou=tou, temps={z: reading(t) for z in ZONES}),
-                      dry_run=dry, policy=policy)
-            bounded(out)
-            if t <= 65.0:
-                assert all(out.wants[c].on for c in CIRCUITS), out.wants
+    for dry in (True, False):
+        out = run(snap(now=DAY.replace(hour=hour), tou=tou, temps={z: reading(t) for z in ZONES}), dry_run=dry)
+        bounded(out)
+        if t <= 65.0:
+            assert out.wants["HP"].on and out.wants["RAD_BASEMENT"].on, out.wants
 
 
 def test_kill_switch_holds_once_then_hands_off_in_live():
