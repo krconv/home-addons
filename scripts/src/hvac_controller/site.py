@@ -70,6 +70,7 @@ class Limits:
     confirm_min: float = 7.0        # live: don't resend a setpoint the thermostat hasn't polled yet
     max_sends_per_hour: int = 4
     co2_fresh_min: float = 15.0     # the Airthings reports every 5 minutes
+    erv_probe_fresh_min: float = 15.0
     hp_fresh_min: float = 5.0       # compressor and power evidence older than this is unknown
     lockout_w: float = 500.0        # under this with a call and the compressor off is lockout evidence
     lockout_min: float = 10.0       # ... continuously, before the heat pump counts as locked out
@@ -150,6 +151,11 @@ class Site:
     co2: str = ""
     erv_mode: str = ""
     return_time: str = ""          # optional input_datetime; absent means no prewarm
+    erv_automation: str = ""
+    radon_flag: str = ""
+    erv_exhaust_out: str = ""
+    boiler_burner: str = ""
+    phones: Mapping[str, str] = field(default_factory=dict)   # person -> notify service, for live notices
     # zone.home; a site constant so a forecast never needs Home Assistant to answer first.
     location: tuple[float, float] = (43.2012, -71.6099)
     # What the live baseline (the hvac app) writes: heat at these setpoints, and East off on-peak
@@ -181,7 +187,8 @@ class Site:
         return frozenset({t.entity for t in self.thermostats.values()} | rooms | {
             self.enabled, self.tou_band, self.airthings_temp, self.airthings_location, self.outdoor,
             self.hp_compressor, self.hp_power, self.boiler_power, self.boiler_ch, self.propane_price,
-            *self.rates.values(), *self.persons, self.co2, self.erv_mode, self.return_time} - {""})
+            *self.rates.values(), *self.persons, self.co2, self.erv_mode, self.return_time, self.erv_automation,
+            self.radon_flag, self.erv_exhaust_out, self.boiler_burner} - {""})
 
 
 SITE = Site(
@@ -219,4 +226,10 @@ SITE = Site(
     co2="sensor.dining_room_carbon_dioxide",
     erv_mode="select.attic_erv_mode",
     return_time="input_datetime.hvac_return_time",
+    erv_automation="automation.erv_control",
+    radon_flag="binary_sensor.safety_high_radon_active",
+    erv_exhaust_out="sensor.attic_erv_exhaust_output_temperature",
+    boiler_burner="binary_sensor.boiler_burner",
+    phones={"person.kodey_converse": "notify.mobile_app_kodeys_iphone",
+            "person.maddy_converse": "notify.mobile_app_madelyns_iphone"},
 )

@@ -59,7 +59,10 @@ hvac:
 The whole-house heating controller that will replace the hvac app. It runs beside it with its own `dry_run`, which defaults to `true`; in dry run it reads Home Assistant and publishes `sensor.hvac_controller_status`, and nothing else. Every 60 seconds it fuses each zone's eye-level room sensors (a settled Airthings counts for its room; the thermostat's own reading is the fallback), and decides for each of the heat pump and three radiant circuits whether it should be on. A circuit is switched by moving its thermostat between two heat setpoints: a hold that keeps the coldest room above 64 °F if the app stops, and a bounded call.
 
 - The status state is `rules (dry)`, `rules` or `disabled`; the attributes carry each zone's temperature and coldest room, each circuit's setpoint and the rule that won.
-- Journals every intent (what it would set, the winning rule, and whether the thermostat shows something else) and a sample every 15 minutes to `/data/hvac-controller/shadow/journal.jsonl` (`live/` when live).
+- Journals a short `tick` line every minute, every intent (what it would set, the winning rule, and whether the thermostat shows something else) and a sample every 15 minutes to `/data/hvac-controller/shadow/journal.jsonl` (`live/` when live).
+- Mirrors the same lines to `/share/hvac-controller/journal-YYYY-MM-DD.jsonl`, one file per day, keeping 14 days. That folder is the `share` folder over the Samba or SSH add-on; `python tools/hvac_shadow_report.py journal-2026-12-01.jsonl` turns a day into a markdown report.
+- Picks an ERV mode it would want (`erv` attribute: intended, actual, the rule, and what `automation.erv_control` would do) but never writes the ERV; `automation.erv_control` stays in charge. `agreement` is `agree`, `policy` (erv_control did its documented thing and the rules differ), `test` (erv_control is off, so the ERV is set by hand) or `drift`.
+- Notices for a zone near the floor, a heat pump lockout, radiant heat needed while the boiler can't fire, and a zone whose room sensors are all stale are journaled as `notify` lines, at most once per episode. They go to the phones of whoever is home only when `dry_run` is `false` and `notify` is `true`.
 - Live only: `input_boolean.hvac_controller_enabled` is the kill switch; off sets every thermostat to its hold once, then leaves them alone. Dry run ignores it.
 - Isolated like hvac: a failure never affects lights or the health check. Don't turn off `dry_run` while the hvac app is live.
 
@@ -138,6 +141,7 @@ hvac:                             # Options for the hvac app (see HVAC App)
   lockout_auto_reset: false
 hvac_controller:                  # Options for the hvac_controller app (see HVAC Controller App)
   dry_run: true
+  notify: false                   # live only: send notices to phones
 ```
 
 ### Lights App Configuration

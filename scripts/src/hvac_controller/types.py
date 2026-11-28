@@ -72,6 +72,16 @@ class HeatPumpObs:
 class BoilerObs:
     power: Optional[bool]     # switch.boiler_power, observed only; None when unavailable
     ch_f: Optional[float]     # CH setpoint readback, None unless fresh
+    burner: Optional[bool] = None   # flame proven (CH or DHW); None when unavailable
+
+
+@dataclass(frozen=True)
+class ErvObs:
+    """The ERV as automation.erv_control leaves it, and the air facts its rules read."""
+    mode: Optional[str] = None             # select.attic_erv_mode
+    automation: Optional[bool] = None      # automation.erv_control on; off during the owner's CO2 tests
+    radon_high: Optional[bool] = None      # binary_sensor.safety_high_radon_active
+    exhaust_out_f: Optional[float] = None  # exhaust air leaving the core, fresh only: the frost probe
 
 
 @dataclass(frozen=True)
@@ -132,6 +142,7 @@ class Snapshot:
     prices: Prices
     outdoor_f: Optional[float] = None
     presence: PresenceObs = field(default_factory=lambda: PresenceObs({}))
+    erv: ErvObs = field(default_factory=ErvObs)
 
 
 @dataclass(frozen=True)
@@ -213,6 +224,8 @@ class Mem:
     outdoor: dict = field(default_factory=dict)    # local hour iso -> outdoor F, the last 26 hours
     presence: dict = field(default_factory=dict)   # {"away_since", "co2": [[iso, ppm]], "co2_key", "rule"}
     outlook: Optional[str] = None                  # last outlook source, to journal transitions
+    erv: dict = field(default_factory=dict)        # {"co2_high", "frost", "key"}: ERV hysteresis and last journaled intent
+    notify: dict = field(default_factory=dict)     # episode key -> {"since", "sent", "clear"}
 
     def to_json(self) -> dict:
         return dict(self.__dict__)
@@ -223,6 +236,14 @@ class Mem:
 
 
 @dataclass(frozen=True)
+class Notice:
+    """One notification episode crossing its debounce: sent at most once (live), journaled always."""
+    key: str
+    title: str
+    message: str
+
+
+@dataclass(frozen=True)
 class Step:
     wants: Mapping[Circuit, Want]
     switches: tuple[Switch, ...]   # live: what to send; dry: the intents to journal
@@ -230,3 +251,4 @@ class Step:
     status: tuple[str, Mapping[str, object]]
     ch: Optional[float] = None      # live: reassert the boiler CH setpoint; dry: the intent to journal
     events: tuple[dict, ...] = ()   # journal lines: lockout, override and foreign-setpoint transitions
+    notices: tuple[Notice, ...] = ()

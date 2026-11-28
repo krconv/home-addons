@@ -2,12 +2,14 @@
  "captured_at": "2026-11-27T22:00:00-05:00",
  "source": "2026-11-27",
  "absent": [
+  "binary_sensor.safety_high_radon_active",
   "input_boolean.hvac_controller_enabled",
   "input_datetime.hvac_return_time",
   "input_number.propane_price",
   "input_number.unitil_mid_peak_rate",
   "input_number.unitil_off_peak_rate",
   "input_number.unitil_on_peak_rate",
+  "sensor.attic_erv_exhaust_output_temperature",
   "sensor.living_room_eye_level_temperature",
   "sensor.main_bedroom_eye_level_temperature",
   "sensor.nook_eye_level_temperature",
@@ -16,6 +18,22 @@
   "sensor.unitil_time_of_use_band"
  ],
  "states": [
+  {
+   "entity_id": "automation.erv_control",
+   "state": "on",
+   "attributes": {},
+   "last_changed": "2026-11-26T21:22:38.325643-05:00",
+   "last_updated": "2026-11-27T21:56:22.014615-05:00",
+   "last_reported": "2026-11-27T21:56:22.014615-05:00"
+  },
+  {
+   "entity_id": "binary_sensor.boiler_burner",
+   "state": "off",
+   "attributes": {},
+   "last_changed": "2026-11-27T21:36:32.074595-05:00",
+   "last_updated": "2026-11-27T21:36:32.074595-05:00",
+   "last_reported": "2026-11-27T21:36:32.074595-05:00"
+  },
   {
    "entity_id": "binary_sensor.heat_pump_compressor",
    "state": "off",

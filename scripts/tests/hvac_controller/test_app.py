@@ -71,7 +71,10 @@ def test_dry_run_is_the_default_and_posts_only_its_status_over_rest(core_api, tm
     assert status["state"] == "rules (dry)"
     assert status["attributes"]["circuits"]["HP"]["rule"] == "guard.floor"   # main bedroom 65.1
     journal = [json.loads(line) for line in open(app.log_path)]
-    assert {j["kind"] for j in journal} == {"intent", "sample", "presence", "forecast"}
+    assert {j["kind"] for j in journal} == {"tick", "intent", "sample", "presence", "forecast", "erv", "notify"}
+    notices = [j for j in journal if j["kind"] == "notify"]
+    assert {j["key"] for j in notices} == {"sensor:WEST", "sensor:FIRST"}   # only the main bedroom reports
+    assert not any(j["sent"] for j in notices)
     assert app.log_path.startswith(str(tmp_path / "shadow"))
 
 

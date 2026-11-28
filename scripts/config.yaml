@@ -1,5 +1,5 @@
 name: "Scripts"
-version: "2026.11.28f"
+version: "2026.11.28g"
 slug: "scripts"
 description: "General-purpose Python automation platform for Home Assistant integrations"
 arch:
@@ -41,6 +41,7 @@ schema:
     lockout_auto_reset: "bool?"
   hvac_controller:
     dry_run: "bool?"
+    notify: "bool?"
     away_lo: "float?"
     away_hi: "float?"
 map:
