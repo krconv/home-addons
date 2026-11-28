@@ -52,6 +52,7 @@ class Comfort:
     day_lo: float = 68.0
     day_hi: float = 70.0
     night_lo: float = 65.0          # floor + 1: the app acts before the thermostat hold does
+    basement_f: float = 65.0        # no heat pump down there: radiant holds this day and night, home or away
     peak_start: time = time(15, 0)  # weekday On-peak start; only "is it soon" is read from it
 
 
@@ -59,6 +60,7 @@ class Comfort:
 class Limits:
     floor_lead_f: float = 1.0       # floor guard engages at FLOOR_F + this (coldest room)
     floor_release_f: float = 1.0    # ... and releases this much higher
+    backup_after_min: float = 60.0  # a floor zone the heat pump hasn't lifted in this long gets radiant too
     hi_stop_f: float = 1.0          # a circuit stops when a zone it serves reaches band hi + this
     margin_f: float = 0.3           # targets sit this far inside the band
     radiant_swing_f: float = 0.5
@@ -94,7 +96,6 @@ class Economics:
     propane_btu_gal: float = 91_500.0
     boiler_eff: float = 0.92
     boiler_kwh_mmbtu: float = 16.0       # board and circulators at low fire: ~$3/MMBTU at off-peak rates
-    switch_margin: float = 0.10          # the idle source must be this much cheaper to take over
 
 
 @dataclass(frozen=True)
@@ -179,7 +180,7 @@ class Site:
                 raise ValueError(f"{c} hold {t.hold_f} leaves its coldest room under {FLOOR_F}")
             if not t.hold_f + 2 <= t.call_f <= MAX_CALL_F:
                 raise ValueError(f"{c} call {t.call_f} must be in {t.hold_f + 2}..{MAX_CALL_F}")
-        if min(self.comfort.day_lo, self.comfort.night_lo) < FLOOR_F + 1:
+        if min(self.comfort.day_lo, self.comfort.night_lo, self.comfort.basement_f) < FLOOR_F + 1:
             raise ValueError("comfort lows must be at least floor + 1")
 
     def read_list(self) -> frozenset[str]:
@@ -197,8 +198,7 @@ SITE = Site(
         "HP": Thermostat("climate.east_wing", hold_f=68, call_f=74, coldest_gap_f=3.0, offset_f=1.8),
         "RAD_WEST": Thermostat("climate.west_wing", hold_f=66, call_f=72, coldest_gap_f=1.0, offset_f=0.0),
         "RAD_FIRST": Thermostat("climate.first_floor", hold_f=68, call_f=72, coldest_gap_f=3.0, offset_f=0.6),
-        # No eye-level reference yet: a comfort-oriented hold, as today's baseline.
-        "RAD_BASEMENT": Thermostat("climate.basement", hold_f=68, call_f=72, coldest_gap_f=1.0, offset_f=0.0),
+        "RAD_BASEMENT": Thermostat("climate.basement", hold_f=66, call_f=72, coldest_gap_f=1.0, offset_f=0.0),
     },
     zones={
         "EAST": ZoneSensors((Room("Main bedroom", "sensor.main_bedroom_eye_level_temperature"),

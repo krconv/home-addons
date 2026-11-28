@@ -6,7 +6,7 @@ import pytest
 
 from src.hvac_controller import cost, sense
 from src.hvac_controller.site import SITE
-from src.hvac_controller.types import BoilerObs, HeatPumpObs, Mem, Policy, Prices, Rule, TstatObs
+from src.hvac_controller.types import BoilerObs, HeatPumpObs, Mem, Prices, Rule, TstatObs
 from tests.hvac_controller.test_core import DAY, RATES, _state, reading, run, snap
 
 PEAK = datetime(2026, 11, 30, 16, 0)
@@ -21,32 +21,21 @@ def test_cost_table_matches_the_context_numbers():
     assert t["On-peak"]["RADIANT"] == pytest.approx(55.2, abs=0.2)
 
 
-def test_on_peak_keeps_the_heat_pump_on_a_near_tie_and_yields_when_radiant_is_clearly_cheaper():
-    out = run(snap(now=PEAK, tou="On-peak", temps=COLD))
-    assert out.mem.primary["source"] == "HP" and out.wants["HP"].on
+def test_on_peak_stays_on_the_heat_pump_even_when_radiant_is_cheaper():
     pricey = Prices({**RATES, "On-peak": 0.90}, 3.83, True)
     out = run(snap(now=PEAK, tou="On-peak", temps=COLD, prices=pricey))
-    assert out.mem.primary["source"] == "RADIANT"
-    assert out.wants["HP"].rule is Rule.PEAK_YIELDS
-    assert out.wants["RAD_WEST"].on and out.wants["RAD_WEST"].rule is Rule.PRIMARY
-    # Radiant running: at 0.66 HP is $52 vs radiant $56, inside the 10% margin, so radiant keeps it.
-    tie = Prices({**RATES, "On-peak": 0.66}, 3.83, True)
-    later = run(snap(now=PEAK + timedelta(minutes=15), tou="On-peak", temps=COLD, prices=tie), out.mem)
-    assert later.mem.primary["source"] == "RADIANT" and "keeps" in later.mem.primary["why"]
-    fresh = run(snap(now=PEAK, tou="On-peak", temps=COLD, prices=tie))
-    assert fresh.mem.primary["source"] == "HP"
+    costs = out.status[1]["cost"]["usd_per_mmbtu"]["On-peak"]
+    assert costs["RADIANT"] < costs["HP"]
+    assert out.wants["HP"].on
+    assert all(out.wants[c].rule is Rule.HP_CARRIES and not out.wants[c].on for c in ("RAD_WEST", "RAD_FIRST"))
 
 
-def test_missing_rates_disable_economic_switching_not_heat():
+def test_missing_rates_only_thin_the_cost_table():
     out = run(snap(now=PEAK, tou="On-peak", temps=COLD, prices=Prices({}, 3.83, True)))
-    assert out.mem.primary["source"] == "HP" and "no economic switching" in out.mem.primary["why"]
     assert out.wants["HP"].on
     attrs = out.status[1]
     assert attrs["cost"]["missing_rates"] == ["Mid-peak", "Off-peak", "On-peak"]
     assert attrs["cost"]["propane_source"].startswith("default")
-    forced = run(snap(now=PEAK, tou="On-peak", temps=COLD, prices=Prices({}, 3.83, True)),
-                 policy=Policy(peak_primary="RADIANT"))
-    assert forced.mem.primary["source"] == "RADIANT"
 
 
 def test_sense_reads_prices_and_flags_the_propane_default():
@@ -74,16 +63,15 @@ def test_sense_trusts_change_only_entities_while_their_source_is_live():
 # --- boiler ---------------------------------------------------------------------------------
 
 def test_boiler_off_makes_radiant_unusable_after_a_debounce():
-    s = snap(now=DAY, temps={"WEST": reading(64.5)}, boiler=BoilerObs(False, None))
+    s = snap(now=DAY, temps={"BASEMENT": reading(64.5)}, boiler=BoilerObs(False, None))
     blip = run(s)
-    assert blip.wants["RAD_WEST"].rule is Rule.FLOOR        # a reconnect blip changes nothing
+    assert blip.wants["RAD_BASEMENT"].rule is Rule.FLOOR    # a reconnect blip changes nothing
     down = run(replace(s, now=DAY + timedelta(minutes=3)), blip.mem)
-    assert down.wants["RAD_WEST"].rule is Rule.UNUSABLE and not down.wants["RAD_WEST"].on
-    assert down.wants["HP"].rule is Rule.FLOOR
+    assert down.wants["RAD_BASEMENT"].rule is Rule.UNUSABLE and not down.wants["RAD_BASEMENT"].on
     assert down.status[1]["unusable"]["RAD_FIRST"] == "boiler off"
     assert down.status[1]["boiler"]["power"] == "off"
     up = run(replace(s, now=DAY + timedelta(minutes=4), boiler=BoilerObs(True, 110.3)), down.mem)
-    assert up.wants["RAD_WEST"].rule is Rule.FLOOR
+    assert up.wants["RAD_BASEMENT"].rule is Rule.FLOOR
     assert [e["what"] for e in up.events] == ["up"]
 
 
@@ -124,7 +112,7 @@ def test_lockout_needs_ten_continuous_minutes_of_fresh_evidence():
     assert [e["what"] for e in out.events] == ["locked"]
     late = run(snap(now=DAY + timedelta(minutes=15), temps=COLD), out.mem)
     assert late.wants["HP"].rule is Rule.UNUSABLE and not late.wants["HP"].on
-    assert late.wants["RAD_WEST"].rule is Rule.PRIMARY and late.wants["RAD_WEST"].on
+    assert late.wants["RAD_WEST"].rule is Rule.BACKUP and late.wants["RAD_WEST"].on
     assert late.status[1]["heat_pump"]["lockout"]["state"] == "locked"
 
 

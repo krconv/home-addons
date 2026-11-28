@@ -8,7 +8,7 @@ from src.hvac_controller.app import ControllerApp
 from tests.hvac.sim import fake_ha
 from tests.hvac.sim.house import House
 from tests.hvac_controller.sim import (CO2_OUT, COMFORT_F, FLOOR, PERSONS, START, STATUS, TARIFF, Agenda, CtlScenario,
-                                       FakeHttp, Feed, Front, bill, bounded_problems, capacity_min, comfort_missed,
+                                       FakeHttp, Feed, Front, bounded_problems, capacity_min, comfort_missed,
                                        controller_service_calls, living_mean, room_min, simulate, standing_problems)
 
 
@@ -85,7 +85,9 @@ def test_lockout_hands_the_house_to_radiant_without_toggling_east(tmp_path):
     assert locked_at <= sc.start + timedelta(hours=2, minutes=20) and cleared_at >= sc.start + timedelta(hours=20)
     during = [x for x in res.rows if locked_at + timedelta(minutes=15) <= x["t"] < cleared_at]
     assert during and all(x["attrs"]["circuits"]["HP"]["rule"] == "policy.unusable" for x in during)
-    assert all(x["attrs"]["primary"]["source"] == "RADIANT" for x in during)
+    upstairs = [x["attrs"]["circuits"][c] for x in during for c in ("RAD_WEST", "RAD_FIRST")]
+    assert all(c["rule"] != "policy.heat_pump_carries" for c in upstairs)
+    assert any(c["on"] and c["rule"] == "policy.radiant_backup" for c in upstairs)
     assert bounded_problems(res) == [] and standing_problems(res.rows) == []   # East never leaves heat
     cap, lows = capacity_min(sc), room_min(res.rows)
     assert all(lows[z] >= min(FLOOR, cap[z]) - 0.5 for z in lows), (lows, cap)
@@ -113,13 +115,15 @@ def peak(tmp_path_factory):
     return {k: simulate(sc, str(tmp_path_factory.mktemp(k))) for k, sc in runs.items()}
 
 
-def test_on_peak_source_follows_delivered_cost(peak):
-    assert {x["attrs"]["primary"]["source"] for x in _on_peak(peak["default"])} == {"HP"}
+def test_on_peak_stays_on_the_heat_pump_whatever_the_prices(peak):
     pricey = _on_peak(peak["pricey"])
-    assert {x["attrs"]["primary"]["source"] for x in pricey} == {"RADIANT"}
-    assert {x["attrs"]["circuits"]["HP"]["rule"] for x in pricey} <= {"policy.peak_yields", "guard.floor"}
+    costs = pricey[0]["attrs"]["cost"]["usd_per_mmbtu"]["On-peak"]
+    assert costs["RADIANT"] < costs["HP"]
+    assert any(x["attrs"]["circuits"]["HP"]["on"] for x in pricey)
+    for x in pricey + _on_peak(peak["default"]):
+        for c in ("RAD_WEST", "RAD_FIRST"):
+            assert x["attrs"]["circuits"][c]["rule"] in ("policy.heat_pump_carries", "guard.floor"), x["attrs"]["circuits"][c]
     assert _on_peak(peak["holiday"], MON) == [] and _on_peak(peak["holiday"])
-    assert bill(peak["pricey"])["total"] < bill(peak["missing"])["total"]
     for res in peak.values():
         assert bounded_problems(res) == [] and standing_problems(res.rows) == []
         assert {z: v for z, v in room_min(res.rows).items() if v < FLOOR - 0.5} == {}
@@ -127,8 +131,6 @@ def test_on_peak_source_follows_delivered_cost(peak):
 
 def test_missing_rates_keep_the_heat_pump_on_peak(peak):
     rows = _on_peak(peak["missing"])
-    assert all(x["attrs"]["primary"]["source"] == "HP" and "no economic switching" in x["attrs"]["primary"]["why"]
-               for x in rows)
     assert any(x["attrs"]["circuits"]["HP"]["on"] for x in rows)
     assert rows[-1]["attrs"]["cost"]["missing_rates"] == ["Mid-peak", "Off-peak", "On-peak"]
 
@@ -184,25 +186,6 @@ def test_a_forecast_outage_degrades_to_yesterday_and_still_holds_the_floor(front
     assert "TimeoutError" in res.rows[-1]["attrs"]["outlook"]["fetch_error"]
     assert [j["source"] for j in res.journal if j["kind"] == "forecast"] == ["forecast", "no_forecast"]
     assert all(x["attrs"]["outlook"]["sun_ahead"] is None for x in res.rows if x["t"] >= gone)
-
-
-@pytest.fixture(scope="module")
-def sunny(tmp_path_factory):
-    """A cold, clear Tuesday: radiant backup would start in the morning."""
-    runs = {"sun": Feed(), "blind": Feed(sun_scale=0.0)}
-    return {k: simulate(CtlScenario(f"sunny_{k}", hours=36, temp_offset=-25, feed=f), str(tmp_path_factory.mktemp(k)))
-            for k, f in runs.items()}
-
-
-def test_sun_ahead_backs_off_morning_radiant_and_keeps_comfort(sunny):
-    def radiant_min(res):
-        return sum(1 for x in res.rows if x["t"].date() == TUE.date() and 6 <= x["t"].hour < 12
-                   for c in ("RAD_WEST", "RAD_FIRST", "RAD_BASEMENT") if x["attrs"]["circuits"][c]["on"])
-    sun, blind = sunny["sun"], sunny["blind"]
-    assert any(c["rule"] == "policy.sun_ahead" for x in sun.rows for c in x["attrs"]["circuits"].values())
-    assert radiant_min(sun) < radiant_min(blind)
-    assert comfort_missed(sun.rows) <= comfort_missed(blind.rows) + 10
-    assert {z: v for z, v in room_min(sun.rows).items() if v < FLOOR - 0.5} == {}
 
 
 @pytest.fixture(scope="module")

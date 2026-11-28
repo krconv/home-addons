@@ -159,15 +159,10 @@ class Band:
 
 @dataclass(frozen=True)
 class Policy:
-    """The eight numbers of the control law. The defaults are RULES mode."""
+    """The numbers of the control law. The defaults are RULES mode."""
     preheat_h: float = 1.0           # heat-pump zones ride at band hi this long before On-peak
-    recover_h: float = 1.5           # the heat pump starts toward a band step-up this early
+    recover_h: float = 1.5           # the heat pump (or radiant backing it up) starts toward a band step-up this early
     hp_swing_f: float = 1.0          # once on, the heat pump runs to target + swing
-    backup_drop_f: float = 2.0       # wing and first-floor radiant hold this far under the heat pump's target
-    peak_primary: Literal["COST", "HP", "RADIANT"] = "COST"   # COST: the cheaper delivered MMBTU, with hysteresis
-    radiant_lead_h: float = 3.0      # when radiant is primary, it starts toward a step-up this early
-    basement_recover_h: float = 2.0
-    basement_stop_h: float = 0.0
 
 
 class Rule(str, Enum):
@@ -177,9 +172,8 @@ class Rule(str, Enum):
     MIN_RUN = "policy.min_run"
     SWING = "policy.swing"
     SATISFIED = "policy.satisfied"
-    PEAK_YIELDS = "policy.peak_yields"
+    HP_CARRIES = "policy.heat_pump_carries"
     BACKUP = "policy.radiant_backup"
-    PRIMARY = "policy.radiant_primary"
     ONE_AT_A_TIME = "policy.one_radiant_at_a_time"
     UNUSABLE = "policy.unusable"
     SUN_AHEAD = "policy.sun_ahead"
@@ -211,11 +205,11 @@ class Mem:
     next confirmed setpoint (a live-write ledger is required before live)."""
     latch: dict = field(default_factory=dict)      # circuit -> {"on", "rule", "why", "slot", "slots_on"}
     floor: list = field(default_factory=list)      # zones held by the floor guard
+    backup: dict = field(default_factory=dict)     # heat-pump floor zones -> {"since", "on"}: radiant backing it up
     intent: dict = field(default_factory=dict)     # circuit -> {"on", "rule"}: last journaled intent
     sent: dict = field(default_factory=dict)       # circuit -> [iso times of sends in the last hour]
     killed: bool = False
     lockout: dict = field(default_factory=dict)    # {"state": suspect|locked, "since", "seen"}; empty is normal
-    primary: dict = field(default_factory=lambda: {"source": "HP", "why": ""})  # last slot's primary source
     boiler_down: Optional[str] = None              # since when the boiler power switch isn't on
     ch_at: Optional[str] = None                    # last CH setpoint reassert (live) or intent (dry)
     confirmed: list = field(default_factory=list)  # circuits seen at our wanted setpoint since the last clear
