@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import threading
+import urllib.parse
 from concurrent.futures import Future
 from datetime import datetime, timedelta
 
@@ -132,3 +133,9 @@ def test_a_hung_fetch_never_blocks_poll(tmp_path):
     release.set()
     om._job.result(5)
     assert om.poll(FETCHED + timedelta(minutes=2)).fetched == FETCHED
+
+
+def test_request_covers_the_horizon_from_any_utc_hour():
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(forecast.url(43.2, -71.6)).query))
+    assert q["timezone"] == "GMT"
+    assert int(q["forecast_days"]) * 24 - 23 >= forecast.HORIZON_H + 3
