@@ -109,16 +109,12 @@ class Tariff:
 
 @dataclass(frozen=True)
 class Anticipation:
-    """How the outlook moves the policy. Forecasts only start heat earlier or skip an optional
-    radiant start; guards run on measured temperatures after them."""
+    """How the outlook moves the policy. Forecasts only start heat earlier; guards run on measured
+    temperatures after them."""
     cold_ref_f: float = 35.0       # recovery leads are the policy's at or above this overnight low
     lead_per_f: float = 0.05       # ... and grow 0.5 h per 10 F colder
     lead_max_h: float = 1.5
     low_window_h: float = 12.0     # the low is the coldest forecast hour this far ahead
-    sun_wm2: float = 300.0         # an hour this sunny counts toward a sunny spell
-    sun_hours: int = 2             # ... this many such hours
-    sun_window_h: float = 4.0      # ... within this far ahead skips optional radiant starts
-    sun_gap_f: float = 1.0         # ... unless the zone is at least this far under target
 
 
 @dataclass(frozen=True)

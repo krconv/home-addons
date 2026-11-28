@@ -30,7 +30,6 @@ class Context:
     outlook: Outlook
     low_f: Optional[float]     # coldest of now and the outlook hours within anticipation.low_window_h
     extra_h: float             # added to every recovery lead
-    sun: Optional[str]         # why optional radiant starts wait for the sun, or None
     erv: ErvIntent
 
 
@@ -60,10 +59,7 @@ def context(snap: Snapshot, mem: Mem, site: Site, fc: Optional[Forecast], events
     temps += [snap.outdoor_f] if snap.outdoor_f is not None else []   # a warm-biased forecast can't hide the cold now
     low = min(temps) if temps else None
     extra = 0.0 if low is None else min(a.lead_max_h, max(0.0, (a.cold_ref_f - low) * a.lead_per_f))
-    sunny = [h for h in out.hours if h.t <= now + timedelta(hours=a.sun_window_h) and h.sun_wm2 >= a.sun_wm2]
-    sun = (f"{len(sunny)} h of sun over {a.sun_wm2:.0f} W/m2 by {sunny[-1].t:%H:%M}"
-           if out.source == "forecast" and len(sunny) >= a.sun_hours else None)
-    return Context(p, evidence, out, low, round(extra, 2), sun, air)
+    return Context(p, evidence, out, low, round(extra, 2), air)
 
 
 def before_peak(p: Presence, snap: Snapshot, site: Site) -> Presence:
@@ -167,11 +163,7 @@ def wants(policy: Policy, snap: Snapshot, latch: Mapping[Circuit, tuple[bool, in
         return on and usable[c] and c in short and (n < lim.min_run_slots or short[c][0] > -lim.radiant_swing_f)
 
     running = [c for c in RADIANT if keeps_running(c)]
-    # Radiant lands hours late: a small basement shortfall ahead of a sunny spell is left to the
-    # sun. Never for radiant backing up the heat pump, nor a circuit already running.
-    sun_waits = {c for c in short if ctx.sun and c == "RAD_BASEMENT" and 0 < short[c][0] < site.anticipation.sun_gap_f
-                 and not latch[c][0]}
-    needy = sorted((c for c in RADIANT if usable[c] and c in short and short[c][0] > 0 and c not in sun_waits),
+    needy = sorted((c for c in RADIANT if usable[c] and c in short and short[c][0] > 0),
                    key=lambda c: -short[c][0])
     chosen = running[0] if running else (needy[0] if needy else None)
     for c in RADIANT:
@@ -187,8 +179,6 @@ def wants(policy: Policy, snap: Snapshot, latch: Mapping[Circuit, tuple[bool, in
             out[c] = Want(True, rule, f"{z} {targets[c] - gap:.1f} toward {targets[c] + lim.radiant_swing_f:.1f}")
         elif c == chosen:
             out[c] = Want(True, on_rule[c], f"{z} {targets[c] - gap:.1f} under {targets[c]:.1f}")
-        elif c in sun_waits:
-            out[c] = Want(False, Rule.SUN_AHEAD, f"{z} {targets[c] - gap:.1f} under {targets[c]:.1f}: {ctx.sun}")
         elif gap > 0:
             out[c] = Want(False, Rule.ONE_AT_A_TIME, f"{z} {targets[c] - gap:.1f} under {targets[c]:.1f}, waits for {chosen}")
         else:
@@ -364,5 +354,5 @@ def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, pol
                      "away_band": {"lo": occ.away.lo, "hi": occ.away.hi, "default": occ.away_default},
                      **ctx.evidence},
         "outlook": {"source": ctx.outlook.source, "why": ctx.outlook.why, "low_f": ctx.low_f,
-                    "lead_extra_h": ctx.extra_h, "sun_ahead": ctx.sun,
+                    "lead_extra_h": ctx.extra_h,
                     "hours": cost.hourly(p, econ, ctx.outlook, snap.now, snap.tou, site.tariff)}}

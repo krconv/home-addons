@@ -185,7 +185,6 @@ def test_a_forecast_outage_degrades_to_yesterday_and_still_holds_the_floor(front
     assert all(s == "no_forecast" for t, s in sources if t >= gone)
     assert "TimeoutError" in res.rows[-1]["attrs"]["outlook"]["fetch_error"]
     assert [j["source"] for j in res.journal if j["kind"] == "forecast"] == ["forecast", "no_forecast"]
-    assert all(x["attrs"]["outlook"]["sun_ahead"] is None for x in res.rows if x["t"] >= gone)
 
 
 @pytest.fixture(scope="module")

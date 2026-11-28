@@ -46,25 +46,10 @@ def test_no_forecast_repeats_yesterday_and_still_leads_on_a_cold_one():
     stale = fc(t - timedelta(hours=4), sun=lambda h: 600.0)
     out = run(s, mem, fc=stale)
     o = out.status[1]["outlook"]
-    assert o["source"] == "no_forecast" and "4.0 h old" in o["why"] and o["sun_ahead"] is None
+    assert o["source"] == "no_forecast" and "4.0 h old" in o["why"]
     assert o["low_f"] == 8.0 and out.wants["HP"].on
     assert [e["source"] for e in out.events if e["kind"] == "forecast"] == ["no_forecast"]
     assert not [e for e in run(s, out.mem, fc=stale).events if e["kind"] == "forecast"]
-
-
-def test_sun_ahead_skips_a_small_radiant_start_but_not_a_large_one_or_the_floor():
-    t = datetime(2026, 12, 1, 8, 0)
-    sunny = fc(t, sun=lambda h: 450.0 if 10 <= h.hour <= 14 else 0.0)
-    # The basement target is 65.3; 65.1 is 0.2 under it.
-    s = replace(snap(now=t, temps={"BASEMENT": reading(65.1)}), presence=HOME)
-    assert run(s).wants["RAD_BASEMENT"].rule is Rule.CALL
-    held = run(s, fc=sunny)
-    assert held.wants["RAD_BASEMENT"].rule is Rule.SUN_AHEAD and not held.wants["RAD_BASEMENT"].on
-    assert "sun" in held.wants["RAD_BASEMENT"].why and held.status[1]["outlook"]["sun_ahead"]
-    far = replace(s, temps={**s.temps, "BASEMENT": reading(64.2, coldest=65.5)})
-    assert run(far, fc=sunny).wants["RAD_BASEMENT"].rule is Rule.CALL
-    cold = replace(s, temps={**s.temps, "BASEMENT": reading(65.1, coldest=64.9)})
-    assert run(cold, fc=sunny).wants["RAD_BASEMENT"].rule is Rule.FLOOR
 
 
 def _away_mem(t):
@@ -127,8 +112,8 @@ def test_forecast_and_presence_never_take_a_band_under_the_floor_or_quiet_the_fl
                 assert out.wants[c].on and out.wants[c].rule is Rule.FLOOR, (t, c, out.wants[c])
         json.dumps(out.status[1])
         st = out.status[1]
-        seen.add((st["presence"]["state"], st["outlook"]["source"], bool(st["outlook"]["sun_ahead"])))
-    assert len(seen) >= 5, seen
+        seen.add((st["presence"]["state"], st["outlook"]["source"]))
+    assert len(seen) == 4, seen
 
 
 def test_a_return_inside_on_peak_brings_comfort_at_the_peak_start():

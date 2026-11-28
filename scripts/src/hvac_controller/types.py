@@ -176,7 +176,6 @@ class Rule(str, Enum):
     BACKUP = "policy.radiant_backup"
     ONE_AT_A_TIME = "policy.one_radiant_at_a_time"
     UNUSABLE = "policy.unusable"
-    SUN_AHEAD = "policy.sun_ahead"
     FLOOR = "guard.floor"
     HI_STOP = "guard.hi_stop"
     BLIND = "guard.blind"
