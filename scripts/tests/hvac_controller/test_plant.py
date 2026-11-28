@@ -184,7 +184,8 @@ def test_unconfirmed_or_unknown_values_are_not_overrides():
 def test_dry_run_records_values_no_known_writer_uses():
     s = snap()
     out = run(replace(s, tstats={**s.tstats, "RAD_FIRST": TstatObs(True, "heat", 85, 68.0, "heating")}))
-    assert out.events[0]["kind"] == "foreign" and out.mem.foreign["RAD_FIRST"]["setpoint"] == 85
+    assert [e["kind"] for e in out.events if e["kind"] == "foreign"] == ["foreign"]
+    assert out.mem.foreign["RAD_FIRST"]["setpoint"] == 85
     assert out.mem.override == {}
     again = run(replace(s, now=DAY + timedelta(minutes=1),
                         tstats={**s.tstats, "RAD_FIRST": TstatObs(True, "heat", 85, 68.0, "heating")}), out.mem)

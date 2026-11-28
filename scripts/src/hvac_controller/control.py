@@ -1,32 +1,92 @@
 """One tick of the controller as a pure function: Snapshot + Mem -> wants, switches, Mem, status.
 
 The policy decides once per circuit per slot; guards run every tick on measured temperatures and
-outrank it, so wrong policy numbers cost money but cannot leave a zone cold.
+outrank it, so wrong policy numbers cost money but cannot leave a zone cold. The forecast and
+presence only choose the band and how early to chase it; a band can't go under 65 and the guards
+read measured rooms, so neither can take a zone below the floor.
 """
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
-from typing import Mapping
+from typing import Mapping, Optional
 
-from . import cost, equipment
+from . import cost, equipment, forecast, presence
+from .forecast import Forecast
 from .site import Site
-from .types import (CIRCUITS, FLOOR_F, RADIANT, SERVES, Band, Blind, Circuit, Mem, Policy, Reading, Rule,
-                    Snapshot, Step, Switch, Want)
+from .types import (CIRCUITS, FLOOR_F, RADIANT, SERVES, Band, Blind, Circuit, Mem, Outlook, Policy, Presence, Reading,
+                    Rule, Snapshot, Step, Switch, Want)
 
 Wants = Mapping[Circuit, Want]
 
 
+@dataclass(frozen=True)
+class Context:
+    """This tick's read of the people and the weather ahead."""
+    presence: Presence
+    evidence: dict
+    outlook: Outlook
+    low_f: Optional[float]     # coldest of now and the outlook hours within anticipation.low_window_h
+    extra_h: float             # added to every recovery lead
+    sun: Optional[str]         # why optional radiant starts wait for the sun, or None
+
+
+def context(snap: Snapshot, mem: Mem, site: Site, fc: Optional[Forecast], events: list) -> Context:
+    now, a = snap.now, site.anticipation
+    if snap.outdoor_f is not None:
+        mem.outdoor[forecast.hour_key(now)] = snap.outdoor_f
+    cut = forecast.hour_key(now - timedelta(hours=26))
+    mem.outdoor = {k: v for k, v in mem.outdoor.items() if k >= cut}
+    p, mem_p, evidence = presence.decide(snap.presence, now, mem.presence, site.occupancy)
+    p = before_peak(p, snap, site)
+    if mem_p["rule"] != mem.presence.get("rule"):
+        events.append({"t": now.isoformat(timespec="seconds"), "kind": "presence", "away": p.away, "rule": p.rule,
+                       "why": p.why, "evidence": evidence})
+    mem.presence = mem_p
+    out = forecast.outlook(fc, now, mem.outdoor)
+    if out.source != mem.outlook:
+        events.append({"t": now.isoformat(timespec="seconds"), "kind": "forecast", "source": out.source,
+                       "why": out.why})
+    mem.outlook = out.source
+    temps = [h.temp_f for h in out.hours if h.temp_f is not None and h.t <= now + timedelta(hours=a.low_window_h)]
+    temps += [snap.outdoor_f] if snap.outdoor_f is not None else []   # a warm-biased forecast can't hide the cold now
+    low = min(temps) if temps else None
+    extra = 0.0 if low is None else min(a.lead_max_h, max(0.0, (a.cold_ref_f - low) * a.lead_per_f))
+    sunny = [h for h in out.hours if h.t <= now + timedelta(hours=a.sun_window_h) and h.sun_wm2 >= a.sun_wm2]
+    sun = (f"{len(sunny)} h of sun over {a.sun_wm2:.0f} W/m2 by {sunny[-1].t:%H:%M}"
+           if out.source == "forecast" and len(sunny) >= a.sun_hours else None)
+    return Context(p, evidence, out, low, round(extra, 2), sun)
+
+
+def before_peak(p: Presence, snap: Snapshot, site: Site) -> Presence:
+    """A return inside On-peak is a return at that peak's start: warm up at the cheaper rate and
+    coast through the peak, as on a day at home. A return set once the peak has begun gets comfort
+    at once."""
+    ret = p.return_at
+    if ret is None or cost.band_ahead(ret, snap.now, snap.tou, site.tariff) != "On-peak":
+        return p
+    start = ret.replace(hour=site.tariff.peak_start_h, minute=0, second=0, microsecond=0)
+    return replace(p, return_at=start, why=f"{p.why}; comfort from {start:%H:%M}, before On-peak")
+
+
+def leads(policy: Policy, extra_h: float) -> Policy:
+    """A colder night starts every recovery earlier; never later than the policy's own lead."""
+    return replace(policy, recover_h=policy.recover_h + extra_h, radiant_lead_h=policy.radiant_lead_h + extra_h,
+                   basement_recover_h=policy.basement_recover_h + extra_h)
+
+
 def step(snap: Snapshot, mem: Mem, site: Site, dry_run: bool, policy: Policy = Policy(),
-         honor_kill: bool = False) -> Step:
+         honor_kill: bool = False, fc: Optional[Forecast] = None) -> Step:
     mem = Mem.from_json(copy.deepcopy(mem.to_json()))
     blocked, events = equipment.blocked(snap, mem, site)
+    ctx = context(snap, mem, site, fc, events)
+    policy = leads(policy, ctx.extra_h)
     if honor_kill and not snap.enabled:
         want = {c: Want(False, Rule.KILL, "kill switch off: every thermostat to its hold") for c in CIRCUITS}
         switches = () if mem.killed else tuple(Switch(c, False) for c in CIRCUITS if snap.tstats[c].available)
         mem.killed, mem.latch = True, {}
-        return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "disabled", blocked),
+        return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "disabled", blocked, ctx),
                     events=tuple(events))
     mem.killed = False
     slot = slot_key(snap.now, site)
@@ -34,16 +94,18 @@ def step(snap: Snapshot, mem: Mem, site: Site, dry_run: bool, policy: Policy = P
         latched = {c: (mem.latch.get(c, {}).get("on", False), mem.latch.get(c, {}).get("slots_on", 0))
                    for c in CIRCUITS}
         mem.primary = primary(policy, snap, mem.primary.get("source", "HP"), blocked, site)
-        fresh = wants(policy, snap, latched, blocked, mem.primary["source"], site)
+        fresh = wants(policy, snap, latched, blocked, mem.primary["source"], site, ctx)
         mem.latch = {c: {"on": w.on, "rule": w.rule.value, "why": w.why, "slot": slot,
                          "slots_on": latched[c][1] + 1 if w.on and latched[c][0] else int(w.on)}
                      for c, w in fresh.items()}
     policy_wants = {c: Want(l["on"], Rule(l["rule"]), l["why"]) for c, l in mem.latch.items()}
-    want = guards(policy_wants, snap, mem, blocked, site)
+    lead = max(policy.recover_h, policy.radiant_lead_h, policy.basement_recover_h)
+    hi = max(band_at(snap.now, site, ctx.presence).hi, band_at(snap.now + timedelta(hours=lead), site, ctx.presence).hi)
+    want = guards(policy_wants, snap, mem, blocked, site, hi)
     events += overrides(want, snap, mem, site, dry_run)
     switches = reconcile(want, snap, mem, site, dry_run)
     ch = equipment.ch_setpoint(snap, mem, site, dry_run)
-    return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "rules", blocked), ch,
+    return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "rules", blocked, ctx), ch,
                 tuple(events))
 
 
@@ -63,7 +125,10 @@ def primary(policy: Policy, snap: Snapshot, running: str, blocked: Mapping[Circu
     return {"source": src, "why": f"On-peak: {why}"}
 
 
-def band_at(t: datetime, site: Site) -> Band:
+def band_at(t: datetime, site: Site, who: Optional[Presence] = None) -> Band:
+    """The comfort schedule, or the away band until an explicit return time."""
+    if who is not None and who.away and (who.return_at is None or t < who.return_at):
+        return site.occupancy.away
     c = site.comfort
     return Band(c.day_lo if c.day_start <= t.time() < c.day_end else c.night_lo, c.day_hi)
 
@@ -74,29 +139,30 @@ def slot_key(t: datetime, site: Site) -> str:
 
 
 def wants(policy: Policy, snap: Snapshot, latch: Mapping[Circuit, tuple[bool, int]],
-          blocked: Mapping[Circuit, str], primary: str, site: Site) -> dict[Circuit, Want]:
+          blocked: Mapping[Circuit, str], primary: str, site: Site, ctx: Context) -> dict[Circuit, Want]:
     """The control law for this slot. Zones without a Reading are skipped; the guards own them."""
-    lim, now = site.limits, snap.now
+    lim, now, who = site.limits, snap.now, ctx.presence
     usable = {c: c not in blocked for c in CIRCUITS}
     temps = {z: t.value for z, t in snap.temps.items() if isinstance(t, Reading)}
-    band = band_at(now, site)
+    band = band_at(now, site, who)
 
     def lo_ahead(h: float) -> float:
-        return max(band.lo, band_at(now + timedelta(hours=h), site).lo)
+        return max(band.lo, band_at(now + timedelta(hours=h), site, who).lo)
 
     on_peak = snap.tou == "On-peak"
     peak_start = datetime.combine(now.date(), site.comfort.peak_start)
     # Mid-peak only happens on non-holiday weekdays before On-peak, so the sensor alone says "soon".
     soon_peak = snap.tou == "Mid-peak" and now >= peak_start - timedelta(hours=policy.preheat_h)
     radiant_primary = primary == "RADIANT"
-    hp_target = band.hi - lim.margin_f if soon_peak else lo_ahead(policy.recover_h) + lim.margin_f
+    hp_target = (band_at(peak_start, site, who).hi - lim.margin_f if soon_peak
+                 else lo_ahead(policy.recover_h) + lim.margin_f)
 
     out: dict[Circuit, Want] = {"HP": _hp(policy, temps, hp_target, soon_peak, radiant_primary,
                                           blocked.get("HP"), latch["HP"], lim.min_run_slots)}
 
     rad_target = (lo_ahead(policy.radiant_lead_h) + lim.margin_f if radiant_primary
                   else hp_target - policy.backup_drop_f)
-    stop_lo = band_at(now + timedelta(hours=policy.basement_stop_h), site).lo
+    stop_lo = band_at(now + timedelta(hours=policy.basement_stop_h), site, who).lo
     basement_lo = stop_lo if stop_lo < band.lo else lo_ahead(policy.basement_recover_h)
     targets = {"RAD_WEST": rad_target, "RAD_FIRST": rad_target, "RAD_BASEMENT": basement_lo + lim.margin_f}
     on_rule = {"RAD_WEST": Rule.PRIMARY if radiant_primary else Rule.BACKUP,
@@ -112,7 +178,11 @@ def wants(policy: Policy, snap: Snapshot, latch: Mapping[Circuit, tuple[bool, in
         return on and usable[c] and c in short and (n < lim.min_run_slots or short[c][0] > -lim.radiant_swing_f)
 
     running = [c for c in RADIANT if keeps_running(c)]
-    needy = sorted((c for c in RADIANT if usable[c] and c in short and short[c][0] > 0),
+    # Radiant lands hours late: a small shortfall ahead of a sunny spell is left to the sun and the
+    # heat pump. Not when radiant carries the house, and never for a circuit already running.
+    sun_waits = {c for c in RADIANT if ctx.sun and c in short and 0 < short[c][0] < site.anticipation.sun_gap_f
+                 and not latch[c][0] and not (radiant_primary and c != "RAD_BASEMENT")}
+    needy = sorted((c for c in RADIANT if usable[c] and c in short and short[c][0] > 0 and c not in sun_waits),
                    key=lambda c: -short[c][0])
     chosen = running[0] if running else (needy[0] if needy else None)
     for c in RADIANT:
@@ -126,6 +196,8 @@ def wants(policy: Policy, snap: Snapshot, latch: Mapping[Circuit, tuple[bool, in
             out[c] = Want(True, rule, f"{z} {targets[c] - gap:.1f} toward {targets[c] + lim.radiant_swing_f:.1f}")
         elif c == chosen:
             out[c] = Want(True, on_rule[c], f"{z} {targets[c] - gap:.1f} under {targets[c]:.1f}")
+        elif c in sun_waits:
+            out[c] = Want(False, Rule.SUN_AHEAD, f"{z} {targets[c] - gap:.1f} under {targets[c]:.1f}: {ctx.sun}")
         elif gap > 0:
             out[c] = Want(False, Rule.ONE_AT_A_TIME, f"{z} {targets[c] - gap:.1f} under {targets[c]:.1f}, waits for {chosen}")
         else:
@@ -153,10 +225,11 @@ def _hp(policy: Policy, temps: Mapping[str, float], target: float, soon_peak: bo
     return Want(False, Rule.SATISFIED, f"{z} {zs[z]:.1f} at or over {target:.1f}")
 
 
-def guards(want: Wants, snap: Snapshot, mem: Mem, blocked: Mapping[Circuit, str], site: Site
-           ) -> dict[Circuit, Want]:
+def guards(want: Wants, snap: Snapshot, mem: Mem, blocked: Mapping[Circuit, str], site: Site,
+           band_hi: float) -> dict[Circuit, Want]:
     """Strongest first: blind (leave it to the thermostat), floor (coldest room near 64 turns on
-    every usable circuit that serves it, on-peak or not), unusable mid-slot, hi stop."""
+    every usable circuit that serves it, on-peak or not), unusable mid-slot, hi stop at the
+    higher of the band's hi now and at the end of the longest recovery lead."""
     lim = site.limits
     engage, release = FLOOR_F + lim.floor_lead_f, FLOOR_F + lim.floor_lead_f + lim.floor_release_f
     floor = set(mem.floor)
@@ -166,7 +239,7 @@ def guards(want: Wants, snap: Snapshot, mem: Mem, blocked: Mapping[Circuit, str]
         elif t.coldest <= engage:
             floor.add(z)
     mem.floor = sorted(floor)
-    hi = band_at(snap.now, site).hi + lim.hi_stop_f
+    hi = band_hi + lim.hi_stop_f
     out = dict(want)
     for c in CIRCUITS:
         temps = {z: snap.temps[z] for z in SERVES[c]}
@@ -258,8 +331,8 @@ def _event(now: datetime, kind: str, circuit: str, what: str) -> dict:
 
 
 def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, policy: Policy, mode: str,
-           blocked: Mapping[Circuit, str]) -> tuple[str, dict]:
-    band = band_at(snap.now, site)
+           blocked: Mapping[Circuit, str], ctx: Context) -> tuple[str, dict]:
+    band, who, occ = band_at(snap.now, site, ctx.presence), ctx.presence, site.occupancy
     zones = {z: ({"temp": round(t.value, 1), "coldest": round(t.coldest, 1), "tier": t.tier.value}
                  if isinstance(t, Reading) else {"blind": t.reason}) for z, t in snap.temps.items()}
     circuits = {c: {"on": w.on, "setpoint": site.thermostats[c].setpoint(w.on), "rule": w.rule.value, "why": w.why}
@@ -278,4 +351,11 @@ def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, pol
                    "ch_plan_f": site.boiler.ch_f, "ch_reasserted": mem.ch_at},
         "heat_pump": {"compressor": snap.hp.compressor, "power_w": snap.hp.power_w,
                       "lockout": mem.lockout or {"state": "normal"}},
-        "floor_guard": list(mem.floor), "policy": asdict(policy), "outdoor": snap.outdoor_f}
+        "floor_guard": list(mem.floor), "policy": asdict(policy), "outdoor": snap.outdoor_f,
+        "presence": {"state": "away" if who.away else "home", "rule": who.rule, "why": who.why,
+                     "return_at": who.return_at.isoformat(timespec="minutes") if who.return_at else None,
+                     "away_band": {"lo": occ.away.lo, "hi": occ.away.hi, "default": occ.away_default},
+                     **ctx.evidence},
+        "outlook": {"source": ctx.outlook.source, "why": ctx.outlook.why, "low_f": ctx.low_f,
+                    "lead_extra_h": ctx.extra_h, "sun_ahead": ctx.sun,
+                    "hours": cost.hourly(p, econ, ctx.outlook, snap.now, snap.tou, site.tariff)}}
