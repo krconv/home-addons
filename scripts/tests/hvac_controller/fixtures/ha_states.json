@@ -3,6 +3,7 @@
  "source": "2026-11-27",
  "absent": [
   "input_boolean.hvac_controller_enabled",
+  "input_datetime.hvac_return_time",
   "input_number.propane_price",
   "input_number.unitil_mid_peak_rate",
   "input_number.unitil_off_peak_rate",
@@ -86,6 +87,38 @@
    "last_changed": "2026-11-27T11:24:17.008217-05:00",
    "last_updated": "2026-11-27T11:24:17.008217-05:00",
    "last_reported": "2026-11-27T11:24:17.008217-05:00"
+  },
+  {
+   "entity_id": "person.kodey_converse",
+   "state": "home",
+   "attributes": {},
+   "last_changed": "2026-11-27T17:06:48.308578-05:00",
+   "last_updated": "2026-11-27T21:39:35.265256-05:00",
+   "last_reported": "2026-11-27T21:39:35.265256-05:00"
+  },
+  {
+   "entity_id": "person.maddy_converse",
+   "state": "home",
+   "attributes": {},
+   "last_changed": "2026-11-27T17:07:17.267888-05:00",
+   "last_updated": "2026-11-27T17:07:17.267888-05:00",
+   "last_reported": "2026-11-27T17:07:17.267888-05:00"
+  },
+  {
+   "entity_id": "select.attic_erv_mode",
+   "state": "Medium",
+   "attributes": {},
+   "last_changed": "2026-11-27T20:00:04.188222-05:00",
+   "last_updated": "2026-11-27T20:00:04.188222-05:00",
+   "last_reported": "2026-11-27T20:00:04.188222-05:00"
+  },
+  {
+   "entity_id": "sensor.dining_room_carbon_dioxide",
+   "state": "875.0",
+   "attributes": {},
+   "last_changed": "2026-11-27T21:56:22.003473-05:00",
+   "last_updated": "2026-11-27T21:56:22.003473-05:00",
+   "last_reported": "2026-11-27T21:56:22.003473-05:00"
   },
   {
    "entity_id": "sensor.dining_room_temperature",

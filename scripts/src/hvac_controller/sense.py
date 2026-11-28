@@ -4,13 +4,13 @@ The validation boundary: after `read`, nothing parses a state string or checks "
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from statistics import mean
 from typing import Mapping, Optional
 
 from .site import Site
-from .types import (CIRCUITS, ZONES, Blind, BoilerObs, HeatPumpObs, Prices, Reading, Snapshot, Tier, TstatObs, Zone,
-                    ZoneTemp)
+from .types import (CIRCUITS, ZONES, Blind, BoilerObs, HeatPumpObs, PresenceObs, Prices, Reading, Snapshot, Tier,
+                    TstatObs, Zone, ZoneTemp)
 
 RawStates = Mapping[str, dict]   # entity_id -> REST state object
 MISSING = ("unavailable", "unknown", "", None)
@@ -30,7 +30,35 @@ def read(states: RawStates, now: datetime, site: Site) -> Snapshot:
         boiler=boiler(states, now, site),
         prices=prices(states, site),
         outdoor_f=_float(_state(states.get(site.outdoor))),
+        presence=presence(states, now, site),
     )
+
+
+def presence(states: RawStates, now: datetime, site: Site) -> PresenceObs:
+    persons = {p: None if (s := _state(states.get(p))) in MISSING else ("home" if s == "home" else "not_home")
+               for p in site.persons}
+    room = _state(states.get(site.airthings_location))
+    erv = _state(states.get(site.erv_mode))
+    co2 = _fresh_float(states.get(site.co2), now, site, site.limits.co2_fresh_min)
+    return PresenceObs(persons, co2 if co2 is not None and co2 > 0 else None,
+                       None if room in MISSING else room, None if erv in MISSING else erv,
+                       return_at(_state(states.get(site.return_time)), now))
+
+
+def return_at(v, now: datetime) -> Optional[datetime]:
+    """An input_datetime with date and time, or time only (its next occurrence); None when unset,
+    unparseable or past."""
+    if v in MISSING:
+        return None
+    try:
+        if ":" not in v[:10]:
+            at = datetime.fromisoformat(v) if len(v) > 10 else None   # date only: no time to aim for
+        else:
+            at = datetime.combine(now.date(), time.fromisoformat(v))
+            at = at if at > now else at + timedelta(days=1)
+    except (TypeError, ValueError):
+        return None
+    return at if at is not None and at.tzinfo is None and at > now else None
 
 
 def fuse_zone(zone: Zone, states: RawStates, now: datetime, site: Site,
