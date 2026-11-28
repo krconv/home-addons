@@ -7,8 +7,9 @@ import pytest
 from src.hvac_controller.app import ControllerApp
 from tests.hvac.sim import fake_ha
 from tests.hvac.sim.house import House
-from tests.hvac_controller.sim import (FLOOR, START, STATUS, TARIFF, CtlScenario, FakeHttp, bill, bounded_problems,
-                                       capacity_min, controller_service_calls, room_min, simulate, standing_problems)
+from tests.hvac_controller.sim import (CO2_OUT, COMFORT_F, FLOOR, PERSONS, START, STATUS, TARIFF, Agenda, CtlScenario,
+                                       FakeHttp, Feed, Front, bill, bounded_problems, capacity_min, comfort_missed,
+                                       controller_service_calls, living_mean, room_min, simulate, standing_problems)
 
 
 @pytest.fixture(scope="module")
@@ -130,3 +131,119 @@ def test_missing_rates_keep_the_heat_pump_on_peak(peak):
                for x in rows)
     assert any(x["attrs"]["circuits"]["HP"]["on"] for x in rows)
     assert rows[-1]["attrs"]["cost"]["missing_rates"] == ["Mid-peak", "Off-peak", "On-peak"]
+
+
+# --- day 3: forecast and occupancy ----------------------------------------------------------
+
+TUE = START.replace(day=1, month=12, hour=0)
+K, M = PERSONS
+
+
+def _at(res, t):
+    return next(x for x in res.rows if x["t"] == t)
+
+
+def _floor_held(res, sc):
+    cap = capacity_min(sc)
+    return {z: v for z, v in room_min(res.rows).items() if cap[z] >= FLOOR and v < FLOOR}
+
+
+@pytest.fixture(scope="module")
+def front(tmp_path_factory):
+    """A cold front arrives Tue 02:00, 30 F colder over 3 h: before the morning step-up, after
+    the thermometer could warn of it."""
+    runs = {"good": dict(feed=Feed(), forks=4), "late": dict(feed=Feed(front_late_h=4)),
+            "outage": dict(feed=Feed(outage=(2, 40))), "none": dict(feed=None)}
+    return {k: (simulate(sc := CtlScenario(f"front_{k}", hours=30, front=Front(14, 30), **kw),
+                         str(tmp_path_factory.mktemp(k))), sc) for k, kw in runs.items()}
+
+
+def test_a_forecast_front_starts_recovery_before_the_thermometer_sees_it(front):
+    before = TUE + timedelta(hours=1)      # the front is still an hour out
+    good, _ = front["good"]
+    none, _ = front["none"]
+    o = _at(good, before)["attrs"]["outlook"]
+    assert o["source"] == "forecast" and o["lead_extra_h"] >= 1.0 and o["low_f"] < 20
+    assert _at(none, before)["attrs"]["outlook"]["lead_extra_h"] < o["lead_extra_h"]
+    assert comfort_missed(good.rows) <= comfort_missed(none.rows)
+    for res, sc in front.values():
+        assert _floor_held(res, sc) == {} and bounded_problems(res) == [] and standing_problems(res.rows) == []
+    assert len(good.forks) == 4
+    cap = capacity_min(front["good"][1])
+    for t, rows in good.forks:
+        assert {z: v for z, v in room_min(rows, settle_min=0).items() if cap[z] >= FLOOR and v < FLOOR} == {}, t
+
+
+def test_a_forecast_outage_degrades_to_yesterday_and_still_holds_the_floor(front):
+    res, sc = front["outage"]
+    sources = [(x["t"], x["attrs"]["outlook"]["source"]) for x in res.rows]
+    gone = next(t for t, s in sources if s == "no_forecast")
+    # Hourly refreshes: the last good fetch is 13:00, an hour before the outage; it ages out at 3 h.
+    assert gone == sc.start + timedelta(hours=4, minutes=1)
+    assert all(s == "no_forecast" for t, s in sources if t >= gone)
+    assert "TimeoutError" in res.rows[-1]["attrs"]["outlook"]["fetch_error"]
+    assert [j["source"] for j in res.journal if j["kind"] == "forecast"] == ["forecast", "no_forecast"]
+    assert all(x["attrs"]["outlook"]["sun_ahead"] is None for x in res.rows if x["t"] >= gone)
+
+
+@pytest.fixture(scope="module")
+def sunny(tmp_path_factory):
+    """A cold, clear Tuesday: radiant backup would start in the morning."""
+    runs = {"sun": Feed(), "blind": Feed(sun_scale=0.0)}
+    return {k: simulate(CtlScenario(f"sunny_{k}", hours=36, temp_offset=-25, feed=f), str(tmp_path_factory.mktemp(k)))
+            for k, f in runs.items()}
+
+
+def test_sun_ahead_backs_off_morning_radiant_and_keeps_comfort(sunny):
+    def radiant_min(res):
+        return sum(1 for x in res.rows if x["t"].date() == TUE.date() and 6 <= x["t"].hour < 12
+                   for c in ("RAD_WEST", "RAD_FIRST", "RAD_BASEMENT") if x["attrs"]["circuits"][c]["on"])
+    sun, blind = sunny["sun"], sunny["blind"]
+    assert any(c["rule"] == "policy.sun_ahead" for x in sun.rows for c in x["attrs"]["circuits"].values())
+    assert radiant_min(sun) < radiant_min(blind)
+    assert comfort_missed(sun.rows) <= comfort_missed(blind.rows) + 10
+    assert {z: v for z, v in room_min(sun.rows).items() if v < FLOOR - 0.5} == {}
+
+
+@pytest.fixture(scope="module")
+def away(tmp_path_factory):
+    """Both out Tue 08:00-17:00 with the return time set; the dog stays home."""
+    ag = Agenda(away=[(K, 20, 29), (M, 20, 29)], return_h=29)
+    return simulate(CtlScenario("away_day", hours=36, temp_offset=-15, feed=Feed(), agenda=ag),
+                    str(tmp_path_factory.mktemp("away")))
+
+
+def test_away_day_sets_back_then_prewarms_for_the_return(away):
+    sc, rows = away.scenario, away.rows
+    state = {x["t"]: x["attrs"]["presence"] for x in rows}
+    leave, back = sc.start + timedelta(hours=20), sc.start + timedelta(hours=29)
+    went = next(t for t in state if t > leave and state[t]["state"] == "away")
+    assert leave + timedelta(minutes=30) <= went <= leave + timedelta(minutes=40)   # GPS lag + 30 min
+    assert _at(away, leave + timedelta(hours=3))["attrs"]["band"] == {"lo": 65.0, "hi": 67.0}
+    assert state[leave + timedelta(hours=3)]["away_band"]["default"]
+    # The return falls On-peak, so comfort comes back at 15:00 and the house coasts the peak.
+    assert _at(away, TUE.replace(hour=15, minute=5))["attrs"]["band"]["lo"] == 68.0
+    assert "before On-peak" in state[TUE.replace(hour=15, minute=5)]["why"]
+    assert min(living_mean(_at(away, back)["rooms"]).values()) >= COMFORT_F
+    assert comfort_missed(rows) == 0 and _floor_held(away, sc) == {}
+    assert [j["rule"] for j in away.journal if j["kind"] == "presence" and j["away"]] == ["presence.away"]
+    co2 = [x["co2"] for x in rows if went <= x["t"] < back]
+    assert co2[-1] < co2[0] and co2[-1] > CO2_OUT + 20   # the dog keeps it above outdoor
+
+
+def test_gps_flaps_never_make_the_house_away(tmp_path):
+    flaps = [(K, 2, 20), (M, 2.1, 20), (K, 8, 25), (M, 8.2, 25), (K, 20, 40), (M, 20.3, 15)]
+    res = simulate(CtlScenario("gps_flap", hours=30, feed=Feed(), agenda=Agenda(flaps=flaps)), str(tmp_path))
+    assert {x["attrs"]["presence"]["state"] for x in res.rows} == {"home"}
+    rules = [j["rule"] for j in res.journal if j["kind"] == "presence"]
+    assert "presence.away_pending" in rules and "presence.away" not in rules
+    assert comfort_missed(res.rows) == 0
+
+
+def test_shadow_with_forecast_and_occupancy_writes_only_its_status(tmp_path):
+    ag = Agenda(away=[(K, 4, 10), (M, 4, 10)], return_h=10)
+    res = simulate(CtlScenario("shadow_d3", mode="shadow", hours=16, feed=Feed(outage=(6, 12)), agenda=ag),
+                   str(tmp_path))
+    assert res.violations == [] and {p for _, p, _ in res.posts} == {f"/states/{STATUS}"}
+    kinds = {j["kind"] for j in res.journal}
+    assert {"presence", "forecast", "intent", "sample"} <= kinds
