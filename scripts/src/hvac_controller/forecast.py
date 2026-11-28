@@ -55,7 +55,7 @@ class Forecast:
 def url(lat: float, lon: float) -> str:
     return API + "?" + urllib.parse.urlencode({
         "latitude": lat, "longitude": lon, "hourly": ",".join(FIELDS), "temperature_unit": "fahrenheit",
-        "timezone": "GMT", "forecast_days": 2})
+        "timezone": "GMT", "forecast_days": 3})
 
 
 def parse(payload: object, fetched: datetime, tz: ZoneInfo) -> Forecast:
