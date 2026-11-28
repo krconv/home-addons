@@ -13,6 +13,7 @@ NIGHT = datetime(2026, 11, 30, 2, 0)
 RATES = {"Off-peak": 0.18188, "Mid-peak": 0.18887, "On-peak": 0.60857}
 PRICES = Prices(RATES, 3.83, propane_default=True)
 HP_IDLE = HeatPumpObs(compressor=False, power_w=5.0)
+HP_RUNNING = HeatPumpObs(compressor=True, power_w=3000.0)
 BOILER_ON = BoilerObs(power=True, ch_f=110.3)
 
 
@@ -77,10 +78,12 @@ def test_radiant_backs_up_a_heat_pump_that_cannot_lift_a_floor_zone():
     stuck = {"FIRST": reading(66.5, coldest=64.8)}
     out, mem = None, Mem()
     for m in range(0, 60, 5):
-        out = run(snap(now=DAY + timedelta(minutes=m), temps=stuck), mem)
+        out = run(snap(now=DAY + timedelta(minutes=m), temps=stuck, hp=HP_RUNNING), mem)
         mem = out.mem
         assert out.wants["HP"].rule is Rule.FLOOR and not out.wants["RAD_FIRST"].on, m
-    out = run(snap(now=DAY + timedelta(minutes=60), temps=stuck), mem)
+    idle = run(snap(now=DAY + timedelta(minutes=60), temps=stuck), mem)
+    assert not idle.wants["RAD_FIRST"].on                   # compressor off: not the heat pump falling short
+    out = run(snap(now=DAY + timedelta(minutes=61), temps=stuck, hp=HP_RUNNING), idle.mem)
     assert out.wants["RAD_FIRST"].rule is Rule.FLOOR and out.wants["RAD_FIRST"].on
     assert not out.wants["RAD_WEST"].on and out.status[1]["radiant_backup"]["FIRST"]["on"]
     rising = run(snap(now=DAY + timedelta(minutes=75), temps={"FIRST": reading(66.5, coldest=65.6)}), out.mem)
@@ -92,7 +95,8 @@ def test_radiant_backs_up_a_heat_pump_that_cannot_lift_a_floor_zone():
 def test_a_heat_pump_making_progress_keeps_radiant_off():
     out, mem = None, Mem()
     for m, coldest in ((0, 64.9), (30, 65.2), (60, 65.4), (90, 65.8)):
-        out = run(snap(now=DAY + timedelta(minutes=m), temps={"EAST": reading(67.0, coldest=coldest)}), mem)
+        out = run(snap(now=DAY + timedelta(minutes=m), temps={"EAST": reading(67.0, coldest=coldest)},
+                       hp=HP_RUNNING), mem)
         mem = out.mem
         assert out.wants["HP"].rule is Rule.FLOOR and not out.wants["RAD_WEST"].on, m
 

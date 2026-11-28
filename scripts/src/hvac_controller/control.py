@@ -241,13 +241,14 @@ def guards(want: Wants, snap: Snapshot, mem: Mem, blocked: Mapping[Circuit, str]
 def floor_backup(snap: Snapshot, floor: set, prev: dict, hp_blocked: bool, engage: float,
                  after_min: float) -> dict:
     """Heat-pump zones in the floor guard. Radiant backs the heat pump up in one once the heat
-    pump is unusable, or has called for `after_min` with the coldest room still at the engage
-    point, and stays on until the zone releases."""
+    pump is unusable, or `after_min` into the episode finds the compressor running and the coldest
+    room still at the engage point; it stays on until the zone releases. A compressor seen off
+    isn't the heat pump failing to keep up: the lockout check owns that."""
     now, out = snap.now, {}
     for z in sorted(floor & set(SERVES["HP"])):
         b = prev.get(z) or {"since": now.isoformat(timespec="seconds"), "on": False}
         stuck = (now - datetime.fromisoformat(b["since"]) >= timedelta(minutes=after_min)
-                 and snap.temps[z].coldest <= engage)
+                 and snap.temps[z].coldest <= engage and snap.hp.compressor is not False)
         out[z] = {"since": b["since"], "on": b["on"] or hp_blocked or stuck}
     return out
 
