@@ -101,3 +101,32 @@ def test_tick_errors_are_logged_and_the_loop_keeps_going(tmp_path, monkeypatch, 
     with caplog.at_level(logging.ERROR):
         asyncio.run(run())
     assert "hvac_controller tick failed in step read" in caplog.text
+
+
+def test_forecast_is_fetched_beside_the_tick_and_cached(core_api, tmp_path):
+    from tests.hvac_controller.test_forecast import Inline, payload
+    fetched = []
+
+    def fetch(u, timeout):
+        fetched.append(u)
+        return payload()
+
+    clock = datetime(2026, 11, 19, 3, 0)
+    app = ControllerApp(logging.getLogger("t.ctl"), {}, {}, http=RestHttp("tok", core_api), clock=lambda: clock,
+                        state_dir=str(tmp_path), forecast_fetch=fetch, forecast_pool=Inline())
+    app.load()
+    asyncio.run(app.tick())
+    outlook = CoreApi.posts[-1][1]["attributes"]["outlook"]
+    assert outlook["source"] == "forecast" and outlook["fetch_error"] is None and len(fetched) == 1
+    assert (tmp_path / "shadow" / "forecast.json").exists()
+    assert ControllerApp(logging.getLogger("t.ctl"), {}, {}, http=RestHttp("tok", core_api),
+                         state_dir=str(tmp_path)).forecaster is None
+
+
+def test_away_band_options_replace_the_default_and_cannot_go_under_65(core_api, tmp_path):
+    app = _app(core_api, tmp_path, {"hvac_controller": {"away_lo": 66, "away_hi": 68}})
+    app.load()
+    asyncio.run(app.tick())
+    assert CoreApi.posts[-1][1]["attributes"]["presence"]["away_band"] == {"lo": 66.0, "hi": 68.0, "default": False}
+    with pytest.raises(ValueError, match="under 65"):
+        _app(core_api, tmp_path, {"hvac_controller": {"away_lo": 63}})

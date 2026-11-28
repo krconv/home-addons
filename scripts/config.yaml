@@ -41,6 +41,8 @@ schema:
     lockout_auto_reset: "bool?"
   hvac_controller:
     dry_run: "bool?"
+    away_lo: "float?"
+    away_hi: "float?"
 map:
   - share:rw
   - config:ro
