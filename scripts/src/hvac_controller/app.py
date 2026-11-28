@@ -5,6 +5,10 @@ forecast is already in hand.
 
 Dry run is structural: the app is built with a Reader and a StatusPublisher for its own entity,
 and no Sender. Nothing it holds can call a service.
+
+The journal is mirrored, line for line, to /share/hvac-controller/journal-YYYY-MM-DD.jsonl (one
+file per local day, the last MIRROR_DAYS kept) so it can be copied off the add-on over Samba or
+SSH for tools/hvac_shadow_report.py.
 """
 from __future__ import annotations
 
@@ -15,19 +19,21 @@ import os
 import urllib.request
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Awaitable, Callable, Optional, Protocol
 
-from . import control, sense
+from . import control, notify, sense
 from .forecast import Fetch, OpenMeteo, http_fetch
 from .site import SITE, Site
-from .types import Band, Mem, Step, Switch
+from .types import Band, Mem, Notice, Reading, Step, Switch
 
 TICK_S = 60
 TICK_TIMEOUT_S = 45
 ALIVE_EVERY = 60
 SAMPLE_EVERY_MIN = 15
 STATE_DIR = "/data/hvac-controller"
+SHARE_DIR = "/share/hvac-controller"
+MIRROR_DAYS = 14
 SUPERVISOR_CORE_API = "http://supervisor/core/api"
 
 Get = Callable[[str], Awaitable[object]]
@@ -93,6 +99,7 @@ class Sender:
 
     def __init__(self, post: Post, site: Site, logger: logging.Logger):
         self._post, self._site, self._logger = post, site, logger
+        self.calls: list[tuple[str, dict]] = []   # attempted, for the journal; drained each tick
 
     async def send(self, s: Switch) -> None:
         t = self._site.thermostats[s.source]
@@ -102,8 +109,16 @@ class Sender:
     async def send_ch(self, value: float) -> None:
         await self._calls((("number/set_value", {"entity_id": self._site.boiler_ch, "value": value}),))
 
+    async def notify(self, n: Notice, to: list[str]) -> None:
+        """Best effort and never retried: a phone can't confirm delivery, so a resend could only duplicate."""
+        for service in to:
+            await self._calls(((service.replace(".", "/", 1),
+                                {"title": n.title, "message": n.message, "data": {"tag": n.key}}),))
+
     async def _calls(self, calls) -> None:
         for service, data in calls:
+            self.calls.append((service, data))
+            self._logger.info(f"hvac_controller call {service} {data}")
             try:
                 await self._post(f"/services/{service}", data)
             except Exception as e:  # the next tick reconciles against what the device shows
@@ -119,9 +134,10 @@ class ControllerApp:
     def __init__(self, logger: logging.Logger, addon_config: dict, app_config: dict,
                  http: Optional[Http] = None, clock: Callable[[], datetime] = local_now,
                  state_dir: str = STATE_DIR, site: Site = SITE, forecast_fetch: Optional[Fetch] = None,
-                 forecast_pool: Optional[Executor] = None):
-        """Production passes no `http`: REST to Home Assistant and Open-Meteo over the network.
-        A caller that injects `http` gets a forecast only if it injects `forecast_fetch` too."""
+                 forecast_pool: Optional[Executor] = None, share_dir: Optional[str] = None):
+        """Production passes no `http`: REST to Home Assistant and Open-Meteo over the network, and
+        the journal mirror under /share. A caller that injects `http` gets a forecast only if it
+        injects `forecast_fetch` too, and a mirror only if it names `share_dir`."""
         opts = addon_config.get("hvac_controller") or {}
         if opts.get("away_lo") is not None or opts.get("away_hi") is not None:
             cur = site.occupancy.away
@@ -130,8 +146,13 @@ class ControllerApp:
         site.validate()
         self.logger, self.clock, self.site = logger, clock, site
         self.dry_run = bool(opts.get("dry_run", True))
-        if forecast_fetch is None and http is None:
-            forecast_fetch = http_fetch
+        self.notify_live = not self.dry_run and bool(opts.get("notify", False))
+        if http is None:
+            forecast_fetch = forecast_fetch or http_fetch
+            share_dir = share_dir or SHARE_DIR
+        self.share_dir = share_dir
+        self._mirror_day: Optional[date] = None
+        self._mirror_error: Optional[date] = None
         http = http if http is not None else RestHttp.from_env()
         self.reader = Reader(http.get)
         self.publisher = StatusPublisher(http.post, site.status)
@@ -197,7 +218,12 @@ class ControllerApp:
         self.mem = out.mem
         self._step = "persist"
         self._save()
-        self._journal(snap, out)
+        to = notify.recipients(snap.presence.persons, self.site.phones)
+        if self.sender is not None and self.notify_live:
+            self._step = "notify"
+            for n in out.notices:   # after the save that marked them sent: at most once, across restarts too
+                await self.sender.notify(n, to)
+        self._journal(snap, out, to)
         self._step = "status"
         state, attrs = out.status
         fetch = {"fetch_error": self.forecaster.error if self.forecaster else "no forecast source"}
@@ -211,13 +237,15 @@ class ControllerApp:
             json.dump(self.mem.to_json(), f)
         os.replace(tmp, self.mem_path)
 
-    def _journal(self, snap, out: Step) -> None:
-        """One "intent" line per Switch: what it sets, the rule that won, and whether the thermostat
-        (driven by the live baseline while this runs dry) shows something else; one per boiler CH
-        reassert; one per lockout, boiler, override or foreign-setpoint transition. A "sample" line
-        every SAMPLE_EVERY_MIN with every zone and circuit, for the shadow report."""
+    def _journal(self, snap, out: Step, to: list[str]) -> None:
+        """A compact "tick" line every tick. One "intent" line per Switch: what it sets, the rule
+        that won, and whether the thermostat (driven by the live baseline while this runs dry)
+        shows something else; one per boiler CH reassert; one per lockout, boiler, override,
+        foreign-setpoint, presence, forecast or ERV transition; one "notify" per notice and one
+        "call" per service call attempted (never in dry run). A "sample" line every
+        SAMPLE_EVERY_MIN with the whole status, for the shadow report."""
         t = snap.now.isoformat(timespec="seconds")
-        lines = []
+        lines = [self._tick_line(t, snap, out)]
         for s in out.switches:
             w, obs, spec = out.wants[s.source], snap.tstats[s.source], self.site.thermostats[s.source]
             lines.append({"t": t, "kind": "intent", "dry_run": self.dry_run, "circuit": s.source,
@@ -230,12 +258,63 @@ class ControllerApp:
                           "value": out.ch, "observed": snap.boiler.ch_f, "rule": "boiler.reassert_ch",
                           "why": f"readback {snap.boiler.ch_f} F, commissioned {out.ch} F"})
         lines += [{**e, "dry_run": self.dry_run} for e in out.events]
+        lines += [{"t": t, "kind": "notify", "dry_run": self.dry_run, "key": n.key, "title": n.title,
+                   "message": n.message, "to": to, "sent": self.notify_live} for n in out.notices]
+        if self.sender is not None:
+            lines += [{"t": t, "kind": "call", "dry_run": self.dry_run, "service": sv, "data": d}
+                      for sv, d in self.sender.calls]
+            self.sender.calls = []
         if self._last_sample is None or (snap.now - self._last_sample).total_seconds() >= SAMPLE_EVERY_MIN * 60:
             self._last_sample = snap.now
             lines.append({"t": t, "kind": "sample", **out.status[1],
                           "observed": {c: {"mode": o.mode, "setpoint": o.setpoint, "reading": o.reading}
                                        for c, o in snap.tstats.items()}})
-        if lines:
-            with open(self.log_path, "a") as f:
-                for line in lines:
-                    f.write(json.dumps(line, default=str) + "\n")
+        text = "".join(json.dumps(line, default=str) + "\n" for line in lines)
+        with open(self.log_path, "a") as f:
+            f.write(text)
+        self._mirror(snap.now.date(), text)
+
+    def _tick_line(self, t: str, snap, out: Step) -> dict:
+        state, attrs = out.status
+        air = attrs["erv"]
+        return {"t": t, "kind": "tick", "mode": state, "tou": snap.tou,
+                "want": {c: [w.on, self.site.thermostats[c].setpoint(w.on), w.rule.value] for c, w in out.wants.items()},
+                "obs": {c: [o.mode, o.setpoint, o.action] if o.available else None for c, o in snap.tstats.items()},
+                "tier": {z: tz.tier.value if isinstance(tz, Reading) else "blind" for z, tz in snap.temps.items()},
+                "floor": attrs["floor_guard"], "presence": attrs["presence"]["state"],
+                "outlook": attrs["outlook"]["source"], "erv": [air["intended"], air["actual"], air["agreement"]],
+                "compressor": snap.hp.compressor, "burner": snap.boiler.burner,
+                "boiler": attrs["boiler"]["power"], "lockout": attrs["heat_pump"]["lockout"]["state"]}
+
+    def _mirror(self, day: date, text: str) -> None:
+        """Best effort: a full or missing /share never costs a tick. A new day prunes old files."""
+        if self.share_dir is None:
+            return
+        try:
+            os.makedirs(self.share_dir, exist_ok=True)
+            if day != self._mirror_day:
+                prune(self.share_dir, day)
+                self._mirror_day = day
+            with open(os.path.join(self.share_dir, f"journal-{day.isoformat()}.jsonl"), "a") as f:
+                f.write(text)
+        except OSError as e:
+            if self._mirror_error != day:
+                self.logger.warning(f"journal mirror to {self.share_dir} failed: {e!r}")
+                self._mirror_error = day
+
+
+def prune(share_dir: str, today: date, keep_days: int = MIRROR_DAYS) -> list[str]:
+    """Delete mirror files older than the last keep_days days (today included); return them."""
+    cut = today - timedelta(days=keep_days - 1)
+    gone = []
+    for name in os.listdir(share_dir):
+        if not (name.startswith("journal-") and name.endswith(".jsonl")):
+            continue
+        try:
+            d = date.fromisoformat(name[len("journal-"):-len(".jsonl")])
+        except ValueError:
+            continue
+        if d < cut:
+            os.remove(os.path.join(share_dir, name))
+            gone.append(name)
+    return sorted(gone)

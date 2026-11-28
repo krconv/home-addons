@@ -12,7 +12,8 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from typing import Mapping, Optional
 
-from . import cost, equipment, forecast, presence
+from . import cost, equipment, erv, forecast, notify, presence
+from .erv import ErvIntent
 from .forecast import Forecast
 from .site import Site
 from .types import (CIRCUITS, FLOOR_F, RADIANT, SERVES, Band, Blind, Circuit, Mem, Outlook, Policy, Presence, Reading,
@@ -23,13 +24,14 @@ Wants = Mapping[Circuit, Want]
 
 @dataclass(frozen=True)
 class Context:
-    """This tick's read of the people and the weather ahead."""
+    """This tick's read of the people, the air and the weather ahead."""
     presence: Presence
     evidence: dict
     outlook: Outlook
     low_f: Optional[float]     # coldest of now and the outlook hours within anticipation.low_window_h
     extra_h: float             # added to every recovery lead
     sun: Optional[str]         # why optional radiant starts wait for the sun, or None
+    erv: ErvIntent
 
 
 def context(snap: Snapshot, mem: Mem, site: Site, fc: Optional[Forecast], events: list) -> Context:
@@ -44,6 +46,11 @@ def context(snap: Snapshot, mem: Mem, site: Site, fc: Optional[Forecast], events
         events.append({"t": now.isoformat(timespec="seconds"), "kind": "presence", "away": p.away, "rule": p.rule,
                        "why": p.why, "evidence": evidence})
     mem.presence = mem_p
+    air, mem_erv = erv.decide(snap.erv, snap.presence.co2_ppm, snap.tou, p, mem.erv)
+    key = [air.mode, air.rule, air.agreement]
+    if key != mem.erv.get("key"):
+        events.append({"t": now.isoformat(timespec="seconds"), "kind": "erv", **air.status()})
+    mem.erv = {**mem_erv, "key": key}
     out = forecast.outlook(fc, now, mem.outdoor)
     if out.source != mem.outlook:
         events.append({"t": now.isoformat(timespec="seconds"), "kind": "forecast", "source": out.source,
@@ -56,7 +63,7 @@ def context(snap: Snapshot, mem: Mem, site: Site, fc: Optional[Forecast], events
     sunny = [h for h in out.hours if h.t <= now + timedelta(hours=a.sun_window_h) and h.sun_wm2 >= a.sun_wm2]
     sun = (f"{len(sunny)} h of sun over {a.sun_wm2:.0f} W/m2 by {sunny[-1].t:%H:%M}"
            if out.source == "forecast" and len(sunny) >= a.sun_hours else None)
-    return Context(p, evidence, out, low, round(extra, 2), sun)
+    return Context(p, evidence, out, low, round(extra, 2), sun, air)
 
 
 def before_peak(p: Presence, snap: Snapshot, site: Site) -> Presence:
@@ -86,8 +93,9 @@ def step(snap: Snapshot, mem: Mem, site: Site, dry_run: bool, policy: Policy = P
         want = {c: Want(False, Rule.KILL, "kill switch off: every thermostat to its hold") for c in CIRCUITS}
         switches = () if mem.killed else tuple(Switch(c, False) for c in CIRCUITS if snap.tstats[c].available)
         mem.killed, mem.latch = True, {}
+        notices = notify.update(notify.conditions(snap, mem, site), snap.now, mem)
         return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "disabled", blocked, ctx),
-                    events=tuple(events))
+                    events=tuple(events), notices=notices)
     mem.killed = False
     slot = slot_key(snap.now, site)
     if any(mem.latch.get(c, {}).get("slot") != slot for c in CIRCUITS):
@@ -105,8 +113,9 @@ def step(snap: Snapshot, mem: Mem, site: Site, dry_run: bool, policy: Policy = P
     events += overrides(want, snap, mem, site, dry_run)
     switches = reconcile(want, snap, mem, site, dry_run)
     ch = equipment.ch_setpoint(snap, mem, site, dry_run)
+    notices = notify.update(notify.conditions(snap, mem, site), snap.now, mem)
     return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "rules", blocked, ctx), ch,
-                tuple(events))
+                tuple(events), notices)
 
 
 def primary(policy: Policy, snap: Snapshot, running: str, blocked: Mapping[Circuit, str], site: Site) -> dict:
@@ -352,6 +361,8 @@ def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, pol
         "heat_pump": {"compressor": snap.hp.compressor, "power_w": snap.hp.power_w,
                       "lockout": mem.lockout or {"state": "normal"}},
         "floor_guard": list(mem.floor), "policy": asdict(policy), "outdoor": snap.outdoor_f,
+        "erv": ctx.erv.status(),
+        "notify": {k: {"since": e["since"], "sent": e["sent"]} for k, e in mem.notify.items()},
         "presence": {"state": "away" if who.away else "home", "rule": who.rule, "why": who.why,
                      "return_at": who.return_at.isoformat(timespec="minutes") if who.return_at else None,
                      "away_band": {"lo": occ.away.lo, "hi": occ.away.hi, "default": occ.away_default},

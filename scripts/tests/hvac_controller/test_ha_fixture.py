@@ -36,7 +36,7 @@ def test_sense_reads_the_recorded_states_into_expected_tiers():
                      "FIRST": (Tier.ROOM, ("Nook",)), "BASEMENT": (Tier.THERMOSTAT, ())}
     assert s.temps["EAST"].value == 71 - SITE.thermostats["HP"].offset_f
     assert s.tstats["RAD_FIRST"].setpoint == 85 and s.tstats["HP"].action == "fan"
-    assert s.boiler == BoilerObs(power=False, ch_f=None)
+    assert s.boiler == BoilerObs(power=False, ch_f=None, burner=False)
     assert s.hp.compressor is False and round(s.hp.power_w) == 217
     assert s.prices.kwh == {} and s.prices.propane_default
     assert s.tou is None and not s.enabled

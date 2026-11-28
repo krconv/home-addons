@@ -9,7 +9,7 @@ from statistics import mean
 from typing import Mapping, Optional
 
 from .site import Site
-from .types import (CIRCUITS, ZONES, Blind, BoilerObs, HeatPumpObs, PresenceObs, Prices, Reading, Snapshot, Tier,
+from .types import (CIRCUITS, ZONES, Blind, BoilerObs, ErvObs, HeatPumpObs, PresenceObs, Prices, Reading, Snapshot, Tier,
                     TstatObs, Zone, ZoneTemp)
 
 RawStates = Mapping[str, dict]   # entity_id -> REST state object
@@ -31,7 +31,26 @@ def read(states: RawStates, now: datetime, site: Site) -> Snapshot:
         prices=prices(states, site),
         outdoor_f=_float(_state(states.get(site.outdoor))),
         presence=presence(states, now, site),
+        erv=erv(states, now, site),
     )
+
+
+def erv(states: RawStates, now: datetime, site: Site) -> ErvObs:
+    mode = _state(states.get(site.erv_mode))
+    return ErvObs(mode=None if mode in MISSING else mode, automation=_on(states.get(site.erv_automation)),
+                  radon_high=_on(states.get(site.radon_flag)),
+                  exhaust_out_f=numeric_within(states.get(site.erv_exhaust_out), now, site,
+                                               site.limits.erv_probe_fresh_min, (-40.0, 100.0)))
+
+
+def numeric_within(st: Optional[dict], now: datetime, site: Site, max_min: float,
+                   plausible: tuple[float, float]) -> Optional[float]:
+    v = _fresh_float(st, now, site, max_min)
+    return v if v is not None and plausible[0] <= v <= plausible[1] else None
+
+
+def _on(st: Optional[dict]) -> Optional[bool]:
+    return {"on": True, "off": False}.get(_state(st))
 
 
 def presence(states: RawStates, now: datetime, site: Site) -> PresenceObs:
@@ -106,8 +125,9 @@ def heat_pump(states: RawStates, now: datetime, site: Site) -> HeatPumpObs:
 
 
 def boiler(states: RawStates, now: datetime, site: Site) -> BoilerObs:
-    return BoilerObs(power={"on": True, "off": False}.get(_state(states.get(site.boiler_power))),
-                     ch_f=_float(_state(states.get(site.boiler_ch))) if _state(states.get(site.boiler_power)) == "on" else None)
+    power = _on(states.get(site.boiler_power))
+    return BoilerObs(power=power, ch_f=_float(_state(states.get(site.boiler_ch))) if power else None,
+                     burner=_on(states.get(site.boiler_burner)))
 
 
 def prices(states: RawStates, site: Site) -> Prices:

@@ -247,3 +247,10 @@ def test_shadow_with_forecast_and_occupancy_writes_only_its_status(tmp_path):
     assert res.violations == [] and {p for _, p, _ in res.posts} == {f"/states/{STATUS}"}
     kinds = {j["kind"] for j in res.journal}
     assert {"presence", "forecast", "intent", "sample"} <= kinds
+
+
+def test_shadow_twin_journals_a_tick_a_minute_and_no_service_call(shadow):
+    ticks = [j for j in shadow.journal if j["kind"] == "tick"]
+    assert len(ticks) == len(shadow.rows)
+    assert all(t["mode"] == "rules (dry)" and t["erv"][0] in ("Minimum", "Medium", "Maximum") for t in ticks)
+    assert not any(j["kind"] == "call" or j.get("sent") is True for j in shadow.journal)
