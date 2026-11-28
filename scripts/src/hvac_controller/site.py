@@ -111,6 +111,8 @@ class Site:
     boiler_ch: str
     rates: Mapping[TouBand, str]
     propane_price: str
+    # zone.home; a site constant so a forecast never needs Home Assistant to answer first.
+    location: tuple[float, float] = (43.2012, -71.6099)
     # What the live baseline (the hvac app) writes: heat at these setpoints, and East off on-peak
     # while West/First take East's target + 1. Anything else seen in dry run is someone else's.
     baseline_setpoints: frozenset[int] = frozenset({64, 65, 66, 68, 69, 70})
