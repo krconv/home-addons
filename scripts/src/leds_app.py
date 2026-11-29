@@ -213,6 +213,14 @@ def switch_indicator(look: SwitchLook, index: int) -> dict[str, int]:
     """`indicator()` for the bar, with each single LED's color and level shown whether the
     load is on or off."""
     params = indicator(look.bar, index)
+    lit = {n for n, _ in look.leds}
+    for state in ("On", "Off") if lit else ():
+        # A bar intensity of 0 turns off every LED, single ones too. Keep the bar at 1 and
+        # turn the other LEDs off one by one instead.
+        if params[f"ledIntensityWhen{state}"] == 0:
+            params[f"ledIntensityWhen{state}"] = 1
+            for n in set(range(1, LEDS_PER_BAR + 1)) - lit:
+                params[f"defaultLed{n}IntensityWhen{state}"] = 0
     for n, led in look.leds:
         params[f"defaultLed{n}ColorWhenOn"] = params[f"defaultLed{n}ColorWhenOff"] = led.color
         params[f"defaultLed{n}IntensityWhenOn"] = led.level
