@@ -37,7 +37,7 @@ def test_an_85_f_test_relay_with_the_boiler_off_is_not_needed_heat():
 
 def test_a_floor_zone_the_heat_pump_is_lifting_is_not_needed_radiant():
     got, _ = ticks(lambda t: snap(now=t, boiler=OFF, temps={"EAST": reading(67.0, coldest=64.9)}), 50)
-    assert (5, "floor:EAST") in got and "boiler" not in [k for _, k in got]
+    assert got == []   # the guard engaging at 64.9 is its job, not news
     got, _ = ticks(lambda t: snap(now=t, boiler=OFF, temps={"BASEMENT": reading(64.9)}), 50)
     assert (30, "boiler") in got
 
@@ -56,18 +56,19 @@ def test_a_burner_flash_inside_the_debounce_restarts_it():
     assert got == [(51, "boiler")]
 
 
-def test_floor_risk_debounces_five_minutes_and_a_flap_inside_clear_does_not_renotify():
+def test_floor_notice_is_one_house_episode_after_thirty_minutes_under_the_floor():
+    """11-29 night journaled three floor notices in 80 minutes for rooms the guard was lifting."""
     def make(t):
         m = (t - DAY) / timedelta(minutes=1)
-        cold = 64.8 if m < 20 or 30 <= m < 40 else 67.0   # released at 20, cold again at 30
-        return snap(now=t, temps={"WEST": reading(69.0, coldest=cold)})
-    got, mem = ticks(make, 45)
-    assert got == [(5, "floor:WEST")]
-    later, mem = ticks(lambda t: snap(now=t), 31, mem, start=DAY + timedelta(minutes=45))
-    assert later == [] and "floor:WEST" not in mem.notify
-    again, _ = ticks(lambda t: snap(now=t, temps={"WEST": reading(69.0, coldest=64.8)}), 6, mem,
-                     start=DAY + timedelta(minutes=80))
-    assert again == [(5, "floor:WEST")]
+        west = 64.8 if m < 40 else 63.8 if m < 100 else 65.5      # engage, under the floor, back
+        first = 63.9 if 60 <= m < 90 else 66.5
+        return snap(now=t, temps={"WEST": reading(69.0, coldest=west), "FIRST": reading(69.0, coldest=first)})
+    got, mem = ticks(make, 120)
+    assert got == [(70, "floor")]
+    assert "WEST 63.8 F" in mem.notify["floor"]["message"]
+    again, _ = ticks(lambda t: snap(now=t, temps={"WEST": reading(69.0, coldest=63.8)}), 31, mem,
+                     start=DAY + timedelta(minutes=120))
+    assert again == []                        # still inside the clear window: same episode
 
 
 def test_lockout_notifies_after_thirty_minutes_without_heat():

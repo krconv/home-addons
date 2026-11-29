@@ -118,16 +118,19 @@ def step(snap: Snapshot, mem: Mem, site: Site, live_allowed: bool = False, polic
     blocked, events = equipment.blocked(snap, mem, site)
     ctx = context(snap, mem, site, fc, events, policy)
     policy = leads(policy, ctx.extra_h)
-    if snap.mode == "off":
-        # Only a controller that was writing has setpoints of its own to take back.
+    live = snap.mode == "live" and live_allowed
+    if snap.mode == "off" or (mem.live and not live):
+        # Only a controller that was writing has setpoints of its own to take back. Off hands back
+        # and stays out; leaving Live for Dry run hands back once, and the next tick runs dry.
         hand_back = live_allowed and mem.live
-        want = {c: Want(False, Rule.KILL, "mode Off: every thermostat to its hold") for c in CIRCUITS}
+        why = "mode Off" if snap.mode == "off" else "left Live"
+        want = {c: Want(False, Rule.KILL, f"{why}: every thermostat to its hold") for c in CIRCUITS}
         switches = tuple(Switch(c, False) for c in CIRCUITS if snap.tstats[c].available) if hand_back else ()
         mem.latch, mem.intent, mem.live = {}, {}, False
         notices = notify.update(notify.conditions(snap, mem, site), snap.now, mem)
-        return Step(want, switches, mem, status(snap, want, mem, site, not hand_back, policy, "off", blocked, ctx,
+        return Step(want, switches, mem, status(snap, want, mem, site, not hand_back, policy,
+                                                "off" if snap.mode == "off" else "hand-back", blocked, ctx,
                                                 live_allowed, settings), events=tuple(events), notices=notices, live=hand_back)
-    live = snap.mode == "live" and live_allowed
     dry_run = not live
     mem.live = live
     slot = slot_key(snap.now, site)
@@ -278,7 +281,8 @@ def guards(want: Wants, snap: Snapshot, mem: Mem, blocked: Mapping[Circuit, str]
         elif t.coldest <= engage:
             floor.add(z)
     mem.floor = sorted(floor)
-    mem.backup = floor_backup(snap, floor, mem.backup, "HP" in blocked, engage, lim.backup_after_min)
+    mem.backup = floor_backup(snap, floor, mem.backup, "HP" in blocked, engage, lim.backup_after_min,
+                              lim.backup_gain_f)
     hi = band_hi + lim.hi_stop_f
     out = dict(want)
     for c in CIRCUITS:
@@ -298,17 +302,22 @@ def guards(want: Wants, snap: Snapshot, mem: Mem, blocked: Mapping[Circuit, str]
 
 
 def floor_backup(snap: Snapshot, floor: set, prev: dict, hp_blocked: bool, engage: float,
-                 after_min: float) -> dict:
+                 after_min: float, gain_f: float) -> dict:
     """Heat-pump zones in the floor guard. Radiant backs the heat pump up in one once the heat
-    pump is unusable, or `after_min` into the episode finds the compressor running and the coldest
-    room still at the engage point; it stays on until the zone releases. A compressor seen off
-    isn't the heat pump failing to keep up: the lockout check owns that."""
+    pump is unusable, or when, with the compressor running and the coldest room still at the
+    engage point, `after_min` into the episode finds that room no higher than `gain_f` off its
+    low, or twice `after_min` finds it there at all. It stays on until the zone releases. A
+    compressor seen off isn't the heat pump failing to keep up: the lockout check owns that."""
     now, out = snap.now, {}
     for z in sorted(floor & set(SERVES["HP"])):
+        cold = snap.temps[z].coldest
         b = prev.get(z) or {"since": now.isoformat(timespec="seconds"), "on": False}
-        stuck = (now - datetime.fromisoformat(b["since"]) >= timedelta(minutes=after_min)
-                 and snap.temps[z].coldest <= engage and snap.hp.compressor is not False)
-        out[z] = {"since": b["since"], "on": b["on"] or hp_blocked or stuck}
+        low = min(b.get("low", cold), cold)
+        held = now - datetime.fromisoformat(b["since"])
+        running = snap.hp.compressor is not False and cold <= engage
+        stuck = running and (held >= timedelta(minutes=2 * after_min)
+                             or (held >= timedelta(minutes=after_min) and cold < low + gain_f))
+        out[z] = {"since": b["since"], "on": b["on"] or hp_blocked or stuck, "low": low}
     return out
 
 

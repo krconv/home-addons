@@ -232,7 +232,28 @@ def test_a_mode_change_takes_effect_on_the_next_tick():
     live = control.step(replace(s, now=DAY + timedelta(minutes=1), mode="live"), dry.mem, SITE, True)
     assert not dry.live and live.live and [x.source for x in live.switches] == ["HP"]
     back = control.step(replace(s, now=DAY + timedelta(minutes=2)), live.mem, SITE, True)
-    assert not back.live and not back.mem.live
+    assert back.live and not back.mem.live and back.status[0] == "hand-back"
+    assert {(x.source, x.on) for x in back.switches} == {(c, False) for c in CIRCUITS}
+    dry_again = control.step(replace(s, now=DAY + timedelta(minutes=3)), back.mem, SITE, True)
+    assert not dry_again.live and dry_again.status[0] == "rules (dry)"
+
+
+def test_leaving_live_with_the_gate_shut_writes_nothing():
+    s = snap(temps={"WEST": reading(67.5)})
+    out = control.step(s, Mem(live=True), SITE, False)
+    assert not out.live and out.switches == ()
+
+
+def test_a_floor_zone_climbing_off_its_low_waits_for_twice_the_backup_delay():
+    """11-29 night: the heat pump lifted the north bedroom from 63.6 to 65.6 in under an hour;
+    radiant would have fired at the hour mark anyway."""
+    out, mem = None, Mem()
+    for m in range(0, 121, 5):
+        coldest = 64.6 - 0.02 * m if m < 30 else min(64.0 + 0.015 * (m - 30), 64.95)   # low at 30, climbing
+        out = run(snap(now=DAY + timedelta(minutes=m), temps={"WEST": reading(67.0, coldest=coldest)},
+                       hp=HP_RUNNING), mem)
+        mem = out.mem
+        assert out.wants["RAD_WEST"].on == (m >= 120), m
 
 
 def test_live_reconcile_waits_for_the_poll_and_caps_sends():

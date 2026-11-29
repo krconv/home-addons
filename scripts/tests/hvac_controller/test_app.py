@@ -146,16 +146,26 @@ def test_away_band_options_replace_the_default_and_cannot_go_under_65(core_api, 
         _app(core_api, tmp_path, {"hvac_controller": {"away_lo": 63}})
 
 
-@pytest.mark.parametrize("opts, writes, state", [
-    ({}, False, "rules (dry, live not allowed)"),
-    ({"hvac_controller": {"dry_run": False}}, True, "rules"),
+LIVE_OK = {"hvac_controller": {"dry_run": False}}
+
+
+@pytest.mark.parametrize("opts, writes, state, blocked", [
+    ({}, False, "rules (dry, live not allowed)", False),
+    (LIVE_OK, True, "rules", False),
+    (LIVE_OK | {"apps": [{"name": "hvac", "enabled": True}], "hvac": {"dry_run": False}},
+     False, "rules (dry, live not allowed)", True),
+    (LIVE_OK | {"apps": [{"name": "hvac", "enabled": False}], "hvac": {"dry_run": False}}, True, "rules", False),
+    (LIVE_OK | {"apps": [{"name": "hvac", "enabled": True}], "hvac": {"dry_run": True}}, True, "rules", False),
 ])
-def test_live_mode_writes_only_when_the_option_permits(core_api, tmp_path, live_mode, opts, writes, state):
+def test_live_mode_writes_only_when_the_option_permits_and_the_old_app_is_not_writing(
+        core_api, tmp_path, live_mode, opts, writes, state, blocked):
     app = _app(core_api, tmp_path, opts)
     app.load()
     asyncio.run(app.tick())
     assert any(p.startswith("/api/services/") for p, _ in CoreApi.posts) is writes
-    assert _status(CoreApi.posts)["state"] == state
+    status = _status(CoreApi.posts)
+    assert status["state"] == state
+    assert (status["attributes"]["control"]["live_blocked"] is not None) is blocked
     assert app.log_path.startswith(str(tmp_path / ("live" if writes else "shadow")))
 
 

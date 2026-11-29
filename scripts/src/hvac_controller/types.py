@@ -215,11 +215,11 @@ class Switch:
 class Mem:
     """The controller's only state, JSON-plain. A lost file starts fresh: policy fields re-derive
     within a slot, a lockout is re-detected in its debounce, an override is forgotten until our
-    next confirmed setpoint (a live-write ledger is required before live), and a trip ends: the
+    next confirmed setpoint (every write is also a journal `call` line), and a trip ends: the
     comfort schedule comes back until the next morning decision."""
     latch: dict = field(default_factory=dict)      # circuit -> {"on", "rule", "why", "slot", "slots_on"}
     floor: list = field(default_factory=list)      # zones held by the floor guard
-    backup: dict = field(default_factory=dict)     # heat-pump floor zones -> {"since", "on"}: radiant backing it up
+    backup: dict = field(default_factory=dict)     # heat-pump floor zones -> {"since", "on", "low"}: radiant backing it up
     intent: dict = field(default_factory=dict)     # circuit -> {"on", "rule"}: last journaled intent
     sent: dict = field(default_factory=dict)       # circuit -> [iso times of sends in the last hour]
     live: bool = False                             # the last tick wrote to the thermostats

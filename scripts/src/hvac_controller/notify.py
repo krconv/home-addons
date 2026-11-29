@@ -1,8 +1,9 @@
 """Notification episodes, as a pure state machine over this tick's conditions.
 
-Four things are worth a phone buzz: a zone's floor at risk, a heat pump lockout, radiant heat
-needed while the boiler can't deliver it, and a zone whose room sensors have all gone stale. A
-boiler that is merely off is not one of them. A condition becomes an episode once it holds for
+Four things are worth a phone buzz: a room under the floor for half an hour while the guard
+calls for heat (one episode for the whole house; the guard engaging is its job, not news), a
+heat pump lockout, radiant heat needed while the boiler can't deliver it, and a zone whose room
+sensors have all gone stale. A boiler that is merely off is not one of them. A condition becomes an episode once it holds for
 its debounce; an episode notifies at most once and ends only after its condition has been clear
 for CLEAR_MIN, so a flapping condition can't notify twice.
 """
@@ -16,6 +17,7 @@ from .site import MAX_CALL_F, Site
 from .types import RADIANT, Mem, Notice, Reading, Snapshot, Tier
 
 CLEAR_MIN = 30.0
+FLOOR_DEBOUNCE_MIN = 30.0
 
 
 @dataclass(frozen=True)
@@ -29,10 +31,11 @@ class Condition:
 def conditions(snap: Snapshot, mem: Mem, site: Site) -> list[Condition]:
     """What is wrong right now, before any debounce. Reads the Mem the guards just updated."""
     out = []
-    for z in mem.floor:
-        t = snap.temps[z]
-        cold = f"coldest room {t.coldest:.1f} F" if isinstance(t, Reading) else "no reading"
-        out.append(Condition(f"floor:{z}", 5.0, f"{z} near the floor", f"{z} {cold}; floor guard calling for heat"))
+    under = [f"{z} {snap.temps[z].coldest:.1f} F" for z in mem.floor
+             if isinstance(snap.temps[z], Reading) and snap.temps[z].coldest < site.floor_f]
+    if under:
+        out.append(Condition("floor", FLOOR_DEBOUNCE_MIN, "House under the floor",
+                             f"{', '.join(under)}, under {site.floor_f:.0f} F with the floor guard calling for heat"))
     if mem.lockout.get("state") == "locked":
         lim = site.limits
         out.append(Condition("lockout", max(0.0, lim.lockout_notify_min - lim.lockout_min), "Heat pump not heating",
