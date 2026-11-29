@@ -139,7 +139,7 @@ class Occupancy:
 class Site:
     thermostats: Mapping[Circuit, Thermostat]
     zones: Mapping[Zone, ZoneSensors]
-    enabled: str
+    mode: str                       # input_select: "Off", "Dry run", "Live"
     status: str
     tou_band: str
     airthings_temp: str
@@ -193,7 +193,7 @@ class Site:
     def read_list(self) -> frozenset[str]:
         rooms = {r.eye_level for z in self.zones.values() for r in z.rooms if r.eye_level}
         return frozenset({t.entity for t in self.thermostats.values()} | rooms | {
-            self.enabled, self.tou_band, self.airthings_temp, self.airthings_location, self.outdoor,
+            self.mode, self.tou_band, self.airthings_temp, self.airthings_location, self.outdoor,
             self.hp_compressor, self.hp_power, self.boiler_power, self.boiler_ch, self.propane_price,
             *self.rates.values(), *self.persons, self.co2, self.erv_mode, self.return_time, self.erv_automation,
             self.radon_flag, self.erv_exhaust_out, self.boiler_burner, self.tess_eta, self.tess_tracker,
@@ -217,7 +217,7 @@ SITE = Site(
                               Room("Dining room"), Room("Mudroom")), "RAD_FIRST"),
         "BASEMENT": ZoneSensors((Room("Basement"),), "RAD_BASEMENT"),
     },
-    enabled="input_boolean.hvac_controller_enabled",
+    mode="input_select.hvac_controller_mode",
     status="sensor.hvac_controller_status",
     tou_band="sensor.unitil_time_of_use_band",
     airthings_temp="sensor.dining_room_temperature",

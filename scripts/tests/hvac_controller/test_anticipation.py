@@ -21,7 +21,7 @@ def fc(fetched: datetime, temp=40.0, sun=lambda t: 0.0) -> Forecast:
 
 
 def run(s, mem=Mem(), **kw):
-    return control.step(s, mem, SITE, dry_run=True, **kw)
+    return control.step(s, mem, SITE, **kw)
 
 
 def test_a_cold_night_ahead_starts_the_morning_recovery_earlier():
@@ -81,7 +81,7 @@ def test_forecast_and_presence_never_take_a_band_under_the_floor_or_quiet_the_fl
                               fc(t - timedelta(hours=5))))
         policy = rnd.choice((Policy(), Policy(recover_h=0.0)))
         s = replace(snap(now=t, temps=temps, tou=cost.scheduled(t, SITE.tariff)), presence=obs)
-        out = control.step(s, mem, SITE, dry_run=True, policy=policy, fc=weather)
+        out = control.step(s, mem, SITE, policy=policy, fc=weather)
         mem = out.mem
         band = out.status[1]["band"]
         assert band["lo"] >= FLOOR_F + 1 and band["hi"] >= band["lo"] + 1

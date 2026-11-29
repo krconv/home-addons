@@ -20,7 +20,7 @@ def shadow(tmp_path_factory):
 def test_dry_run_holds_no_sender(tmp_path):
     app = ControllerApp(logging.getLogger("t"), {}, {}, http=FakeHttp(None, dry_run_spy=True),
                          state_dir=str(tmp_path))
-    assert app.dry_run and app.sender is None
+    assert not app.live_allowed and app.sender is None
 
 
 def test_spy_refuses_any_dry_run_service_call():

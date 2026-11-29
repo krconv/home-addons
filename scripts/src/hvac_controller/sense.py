@@ -16,6 +16,7 @@ from .types import (CIRCUITS, ZONES, Blind, BoilerObs, ErvObs, HeatPumpObs, Pres
 RawStates = Mapping[str, dict]   # entity_id -> REST state object
 MISSING = ("unavailable", "unknown", "", None)
 TOU = ("Off-peak", "Mid-peak", "On-peak")
+MODES = {"Off": "off", "Dry run": "dry", "Live": "live"}
 FEET_PER_KM = 3280.84   # the Proximity integration reports feet
 
 
@@ -24,7 +25,7 @@ def read(states: RawStates, now: datetime, site: Site) -> Snapshot:
     tou = _state(states.get(site.tou_band))
     return Snapshot(
         now=now,
-        enabled=_state(states.get(site.enabled)) == "on",
+        mode=MODES.get(_state(states.get(site.mode)), "dry"),
         temps={z: fuse_zone(z, states, now, site, tstats) for z in ZONES},
         tstats=tstats,
         tou=tou if tou in TOU else None,

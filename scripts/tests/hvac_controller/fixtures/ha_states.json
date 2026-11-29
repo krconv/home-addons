@@ -4,12 +4,12 @@
  "absent": [
   "binary_sensor.safety_high_radon_active",
   "device_tracker.tess_location_tracker",
-  "input_boolean.hvac_controller_enabled",
   "input_datetime.hvac_return_time",
   "input_number.propane_price",
   "input_number.unitil_mid_peak_rate",
   "input_number.unitil_off_peak_rate",
   "input_number.unitil_on_peak_rate",
+  "input_select.hvac_controller_mode",
   "sensor.attic_erv_exhaust_output_temperature",
   "sensor.home_nearest_direction_of_travel",
   "sensor.home_nearest_distance",

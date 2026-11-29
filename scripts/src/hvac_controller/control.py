@@ -108,20 +108,27 @@ def leads(policy: Policy, extra_h: float) -> Policy:
     return replace(policy, recover_h=policy.recover_h + extra_h)
 
 
-def step(snap: Snapshot, mem: Mem, site: Site, dry_run: bool, policy: Policy = Policy(),
-         honor_kill: bool = False, fc: Optional[Forecast] = None) -> Step:
+def step(snap: Snapshot, mem: Mem, site: Site, live_allowed: bool = False, policy: Policy = Policy(),
+         fc: Optional[Forecast] = None, push: bool = False) -> Step:
+    """`live_allowed` is the add-on's dry_run option inverted: the hard gate. The mode helper
+    chooses within it each tick, so Live with the gate shut runs exactly as Dry run. `push` (the
+    notify option) sends notices to phones, only on ticks that write by rules."""
     mem = Mem.from_json(copy.deepcopy(mem.to_json()))
     blocked, events = equipment.blocked(snap, mem, site)
     ctx = context(snap, mem, site, fc, events, policy)
     policy = leads(policy, ctx.extra_h)
-    if honor_kill and not snap.enabled:
-        want = {c: Want(False, Rule.KILL, "kill switch off: every thermostat to its hold") for c in CIRCUITS}
-        switches = () if mem.killed else tuple(Switch(c, False) for c in CIRCUITS if snap.tstats[c].available)
-        mem.killed, mem.latch = True, {}
+    if snap.mode == "off":
+        # Only a controller that was writing has setpoints of its own to take back.
+        hand_back = live_allowed and mem.live
+        want = {c: Want(False, Rule.KILL, "mode Off: every thermostat to its hold") for c in CIRCUITS}
+        switches = tuple(Switch(c, False) for c in CIRCUITS if snap.tstats[c].available) if hand_back else ()
+        mem.latch, mem.intent, mem.live = {}, {}, False
         notices = notify.update(notify.conditions(snap, mem, site), snap.now, mem)
-        return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "disabled", blocked, ctx),
-                    events=tuple(events), notices=notices)
-    mem.killed = False
+        return Step(want, switches, mem, status(snap, want, mem, site, not hand_back, policy, "off", blocked, ctx,
+                                                live_allowed), events=tuple(events), notices=notices, live=hand_back)
+    live = snap.mode == "live" and live_allowed
+    dry_run = not live
+    mem.live = live
     slot = slot_key(snap.now, site)
     if any(mem.latch.get(c, {}).get("slot") != slot for c in CIRCUITS):
         latched = {c: (mem.latch.get(c, {}).get("on", False), mem.latch.get(c, {}).get("slots_on", 0))
@@ -137,8 +144,8 @@ def step(snap: Snapshot, mem: Mem, site: Site, dry_run: bool, policy: Policy = P
     switches = reconcile(want, snap, mem, site, dry_run)
     ch = equipment.ch_setpoint(snap, mem, site, dry_run)
     notices = notify.update(notify.conditions(snap, mem, site), snap.now, mem)
-    return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "rules", blocked, ctx), ch,
-                tuple(events), notices)
+    return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "rules", blocked, ctx,
+                                                    live_allowed), ch, tuple(events), notices, live, live and push)
 
 
 def regime(t: datetime, site: Site, ctx: Optional[Context] = None) -> tuple[Band, Optional[Rule], str]:
@@ -378,7 +385,7 @@ def _event(now: datetime, kind: str, circuit: str, what: str) -> dict:
 
 
 def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, policy: Policy, mode: str,
-           blocked: Mapping[Circuit, str], ctx: Context) -> tuple[str, dict]:
+           blocked: Mapping[Circuit, str], ctx: Context, live_allowed: bool = False) -> tuple[str, dict]:
     (band, held, why), who, occ = regime(snap.now, site, ctx), ctx.presence, site.occupancy
     zones = {z: ({"temp": round(t.value, 1), "coldest": round(t.coldest, 1), "tier": t.tier.value}
                  if isinstance(t, Reading) else {"blind": t.reason}) for z, t in snap.temps.items()}
@@ -387,7 +394,10 @@ def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, pol
                 | ({"foreign": mem.foreign[c]} if c in mem.foreign else {})
                 for c, w in want.items()}
     p, econ, b = snap.prices, site.economics, snap.boiler
-    return (f"{mode} (dry)" if dry_run else mode), {
+    if mode == "rules" and dry_run:
+        mode = "rules (dry, live not allowed)" if snap.mode == "live" else "rules (dry)"
+    return mode, {
+        "control": {"mode": snap.mode, "live_allowed": live_allowed, "writing": not dry_run},
         "band": {"lo": band.lo, "hi": band.hi, "rule": held.value if held else "comfort", "why": why}, "tou": snap.tou, "zones": zones, "circuits": circuits,
         "unusable": dict(blocked),
         "cost": {"usd_per_mmbtu": cost.table(p, econ), "cop": econ.cop, "boiler_eff": econ.boiler_eff,

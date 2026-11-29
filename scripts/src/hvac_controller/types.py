@@ -27,6 +27,9 @@ SERVES: Mapping[Circuit, tuple[Zone, ...]] = {
 
 TouBand = Literal["Off-peak", "Mid-peak", "On-peak"]
 
+# What the mode helper asks for. "live" writes only when the add-on's dry_run option permits it.
+Mode = Literal["off", "dry", "live"]
+
 
 class Tier(str, Enum):
     ROOM = "room"              # eye-level templates and/or a settled Airthings
@@ -137,7 +140,7 @@ class Outlook:
 class Snapshot:
     """Everything one decision needs, already validated by sense.read."""
     now: datetime
-    enabled: bool
+    mode: Mode
     temps: Mapping[Zone, ZoneTemp]
     tstats: Mapping[Circuit, TstatObs]
     tou: Optional[TouBand]
@@ -188,7 +191,7 @@ class Rule(str, Enum):
     FLOOR = "guard.floor"
     HI_STOP = "guard.hi_stop"
     BLIND = "guard.blind"
-    KILL = "kill_switch"
+    KILL = "mode.off"
 
 
 @dataclass(frozen=True)
@@ -217,7 +220,7 @@ class Mem:
     backup: dict = field(default_factory=dict)     # heat-pump floor zones -> {"since", "on"}: radiant backing it up
     intent: dict = field(default_factory=dict)     # circuit -> {"on", "rule"}: last journaled intent
     sent: dict = field(default_factory=dict)       # circuit -> [iso times of sends in the last hour]
-    killed: bool = False
+    live: bool = False                             # the last tick wrote to the thermostats
     lockout: dict = field(default_factory=dict)    # {"state": suspect|locked, "since", "seen"}; empty is normal
     boiler_down: Optional[str] = None              # since when the boiler power switch isn't on
     ch_at: Optional[str] = None                    # last CH setpoint reassert (live) or intent (dry)
@@ -256,3 +259,5 @@ class Step:
     ch: Optional[float] = None      # live: reassert the boiler CH setpoint; dry: the intent to journal
     events: tuple[dict, ...] = ()   # journal lines: lockout, override and foreign-setpoint transitions
     notices: tuple[Notice, ...] = ()
+    live: bool = False              # switches and ch go to Home Assistant this tick
+    push: bool = False              # ... and notices to the phones

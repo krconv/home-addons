@@ -30,7 +30,7 @@ def away_mem(t, **kw) -> Mem:
 def tick(t, who=AWAY, mem=None, tou=None, temps=None, outdoor=None, **kw):
     s = replace(snap(now=t, tou=tou or control.cost.scheduled(t, SITE.tariff), temps=temps or COOL),
                 presence=who, outdoor_f=outdoor)
-    return control.step(s, away_mem(t) if mem is None else mem, SITE, dry_run=True, **kw)
+    return control.step(s, away_mem(t) if mem is None else mem, SITE, **kw)
 
 
 def in_trip(t) -> Mem:
@@ -248,7 +248,7 @@ def test_the_pre_peak_run_stops_at_the_coast_instead_of_finishing_its_minimum_ru
 def test_radiant_backing_up_a_downed_heat_pump_does_not_coast():
     s = replace(snap(now=TUE.replace(hour=16), tou="On-peak", temps=COOL), presence=HOME, outdoor_f=30.0)
     s = replace(s, tstats={**s.tstats, "HP": TstatObs(False)})
-    out = control.step(s, Mem(), SITE, dry_run=True)
+    out = control.step(s, Mem(), SITE)
     assert out.status[1]["band"]["rule"] == "policy.peak_coast"
     backed = [out.wants[c] for c in ("RAD_WEST", "RAD_FIRST")]
     assert any(w.on and w.rule is Rule.BACKUP and "68.3" in w.why for w in backed)

@@ -49,6 +49,11 @@ class CoreApi(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
+def live_mode(monkeypatch):
+    monkeypatch.setattr(CoreApi, "states", CoreApi.states + [_st("input_select.hvac_controller_mode", "Live")])
+
+
+@pytest.fixture
 def core_api():
     server = ThreadingHTTPServer(("127.0.0.1", 0), CoreApi)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -66,7 +71,7 @@ def test_dry_run_is_the_default_and_posts_only_its_status_over_rest(core_api, tm
     app = _app(core_api, tmp_path, {})
     app.load()
     asyncio.run(app.tick())
-    assert app.dry_run and [p for p, _ in CoreApi.posts] == ["/api/states/sensor.hvac_controller_status"]
+    assert not app.live_allowed and [p for p, _ in CoreApi.posts] == ["/api/states/sensor.hvac_controller_status"]
     status = CoreApi.posts[0][1]
     assert status["state"] == "rules (dry)"
     assert status["attributes"]["circuits"]["HP"]["rule"] == "guard.floor"   # main bedroom 65.1
@@ -78,11 +83,11 @@ def test_dry_run_is_the_default_and_posts_only_its_status_over_rest(core_api, tm
     assert app.log_path.startswith(str(tmp_path / "shadow"))
 
 
-def test_live_sends_mode_then_setpoint(core_api, tmp_path):
+def test_live_sends_mode_then_setpoint(core_api, tmp_path, live_mode):
     app = _app(core_api, tmp_path, {"hvac_controller": {"dry_run": False}})
     app.load()
     asyncio.run(app.tick())
-    # The kill switch helper is missing, so live reads as disabled: every thermostat to its hold, once.
+    assert app.log_path.startswith(str(tmp_path / "live"))
     sent = [(p, b) for p, b in CoreApi.posts if p.startswith("/api/services/")]
     first = [x for x in sent if x[1]["entity_id"] == "climate.first_floor"]
     assert first == [("/api/services/climate/set_hvac_mode", {"entity_id": "climate.first_floor", "hvac_mode": "heat"}),
@@ -133,3 +138,24 @@ def test_away_band_options_replace_the_default_and_cannot_go_under_65(core_api, 
     assert CoreApi.posts[-1][1]["attributes"]["presence"]["away_band"] == {"lo": 66.0, "hi": 68.0, "default": False}
     with pytest.raises(ValueError, match="under 65"):
         _app(core_api, tmp_path, {"hvac_controller": {"away_lo": 63}})
+
+
+@pytest.mark.parametrize("opts, writes, state", [
+    ({}, False, "rules (dry, live not allowed)"),
+    ({"hvac_controller": {"dry_run": False}}, True, "rules"),
+])
+def test_live_mode_writes_only_when_the_option_permits(core_api, tmp_path, live_mode, opts, writes, state):
+    app = _app(core_api, tmp_path, opts)
+    app.load()
+    asyncio.run(app.tick())
+    assert any(p.startswith("/api/services/") for p, _ in CoreApi.posts) is writes
+    assert CoreApi.posts[-1][1]["state"] == state
+    assert app.log_path.startswith(str(tmp_path / ("live" if writes else "shadow")))
+
+
+def test_dry_run_mode_journals_to_shadow_even_when_live_is_allowed(core_api, tmp_path):
+    app = _app(core_api, tmp_path, {"hvac_controller": {"dry_run": False}})
+    app.load()
+    asyncio.run(app.tick())
+    assert not any(p.startswith("/api/services/") for p, _ in CoreApi.posts)
+    assert app.log_path.startswith(str(tmp_path / "shadow")) and app.mem_path.startswith(str(tmp_path / "live"))

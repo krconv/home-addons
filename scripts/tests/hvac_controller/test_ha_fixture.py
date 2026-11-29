@@ -2,7 +2,7 @@
 
 The fixture is 2026-11-27 22:00 from the lab archive (fixtures/build_ha_states.py): the boiler
 was powered off for a probe calibration with the radiant thermostats at 85, the Airthings sat in
-the Nook, and the eye-level templates, rate helpers, TOU band and kill switch weren't archived.
+the Nook, and the eye-level templates, rate helpers, TOU band and mode helper weren't archived.
 """
 import json
 import os
@@ -40,7 +40,7 @@ def test_sense_reads_the_recorded_states_into_expected_tiers():
     assert s.boiler == BoilerObs(power=False, ch_f=None, burner=False)
     assert s.hp.compressor is False and round(s.hp.power_w) == 217
     assert s.prices.kwh == {} and s.prices.propane_default
-    assert s.tou is None and not s.enabled
+    assert s.tou is None and s.mode == "dry"
 
 
 def test_missing_data_goes_blind_or_down_a_tier():
@@ -52,10 +52,10 @@ def test_missing_data_goes_blind_or_down_a_tier():
 
 def test_a_dry_tick_over_the_recording_flags_foreign_setpoints_and_the_boiler():
     states = _states()
-    out = control.step(sense.read(states, NOW, SITE), Mem(), SITE, dry_run=True)
+    out = control.step(sense.read(states, NOW, SITE), Mem(), SITE)
     assert sorted(e["circuit"] for e in out.events if e["kind"] == "foreign") == ["RAD_BASEMENT", "RAD_FIRST", "RAD_WEST"]
     assert out.ch is None
-    later = control.step(sense.read(states, NOW + timedelta(minutes=3), SITE), out.mem, SITE, dry_run=True)
+    later = control.step(sense.read(states, NOW + timedelta(minutes=3), SITE), out.mem, SITE)
     assert later.status[1]["unusable"] == {c: "boiler off" for c in ("RAD_WEST", "RAD_FIRST", "RAD_BASEMENT")}
     assert later.status[0] == "rules (dry)"
     json.dumps(later.status[1])
@@ -67,7 +67,7 @@ def test_presence_evidence_reads_from_the_recording():
     assert (s.presence.co2_ppm, s.presence.co2_room, s.presence.erv_mode) == (875.0, "Nook", "Medium")
     assert s.presence.return_at is None   # input_datetime.hvac_return_time doesn't exist yet
     assert (s.presence.tess_eta, s.presence.tess_km, s.presence.nearest_km, s.presence.nearest_dir) == (None,) * 4
-    out = control.step(s, Mem(), SITE, dry_run=True)
+    out = control.step(s, Mem(), SITE)
     assert out.status[1]["presence"]["rule"] == "presence.person_home"
     assert out.status[1]["presence"]["trip"] == {"on": False, "since": None, "decided": None, "returning": None}
     assert out.status[1]["outlook"]["source"] == "no_forecast" and len(out.status[1]["outlook"]["hours"]) == 24
