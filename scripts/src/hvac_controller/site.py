@@ -62,6 +62,7 @@ class Limits:
     floor_lead_f: float = 1.0       # floor guard engages at FLOOR_F + this (coldest room)
     floor_release_f: float = 1.0    # ... and releases this much higher
     backup_after_min: float = 60.0  # a floor zone the heat pump hasn't lifted in this long gets radiant too
+    backup_gain_f: float = 0.3      # ... unless its coldest room has climbed this far off its low
     hi_stop_f: float = 1.0          # a circuit stops when a zone it serves reaches band hi + this
     margin_f: float = 0.3           # targets sit this far inside the band
     radiant_swing_f: float = 0.5
