@@ -2,7 +2,7 @@
 
 The fixture is 2026-11-27 22:00 from the lab archive (fixtures/build_ha_states.py): the boiler
 was powered off for a probe calibration with the radiant thermostats at 85, the Airthings sat in
-the Nook, and the eye-level templates, rate helpers, TOU band and mode helper weren't archived.
+the Nook, and the eye-level templates, rate, mode and setting helpers and TOU band weren't archived.
 """
 import json
 import os

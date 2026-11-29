@@ -35,6 +35,8 @@ def read(states: RawStates, now: datetime, site: Site) -> Snapshot:
         outdoor_f=_float(_state(states.get(site.outdoor))),
         presence=presence(states, now, site),
         erv=erv(states, now, site),
+        settings={k: v for k, e in site.helpers.items()
+                  if (v := _float(_state(states.get(e)))) is not None and math.isfinite(v)},
     )
 
 

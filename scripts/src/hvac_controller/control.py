@@ -19,8 +19,8 @@ from typing import Mapping, Optional
 from . import cost, equipment, erv, forecast, notify, presence
 from .erv import ErvIntent
 from .forecast import Forecast
-from .site import Site
-from .types import (CIRCUITS, FLOOR_F, RADIANT, SERVES, Band, Blind, Circuit, Mem, Outlook, Policy, Presence, Reading,
+from .site import Site, tuned
+from .types import (CIRCUITS, RADIANT, SERVES, Band, Blind, Circuit, Mem, Outlook, Policy, Presence, Reading,
                     Rule, Snapshot, Step, Switch, TouBand, Want)
 
 Wants = Mapping[Circuit, Want]
@@ -114,6 +114,7 @@ def step(snap: Snapshot, mem: Mem, site: Site, live_allowed: bool = False, polic
     chooses within it each tick, so Live with the gate shut runs exactly as Dry run. `push` (the
     notify option) sends notices to phones, only on ticks that write by rules."""
     mem = Mem.from_json(copy.deepcopy(mem.to_json()))
+    site, settings = tuned(site, snap.settings)
     blocked, events = equipment.blocked(snap, mem, site)
     ctx = context(snap, mem, site, fc, events, policy)
     policy = leads(policy, ctx.extra_h)
@@ -125,7 +126,7 @@ def step(snap: Snapshot, mem: Mem, site: Site, live_allowed: bool = False, polic
         mem.latch, mem.intent, mem.live = {}, {}, False
         notices = notify.update(notify.conditions(snap, mem, site), snap.now, mem)
         return Step(want, switches, mem, status(snap, want, mem, site, not hand_back, policy, "off", blocked, ctx,
-                                                live_allowed), events=tuple(events), notices=notices, live=hand_back)
+                                                live_allowed, settings), events=tuple(events), notices=notices, live=hand_back)
     live = snap.mode == "live" and live_allowed
     dry_run = not live
     mem.live = live
@@ -145,7 +146,7 @@ def step(snap: Snapshot, mem: Mem, site: Site, live_allowed: bool = False, polic
     ch = equipment.ch_setpoint(snap, mem, site, dry_run)
     notices = notify.update(notify.conditions(snap, mem, site), snap.now, mem)
     return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "rules", blocked, ctx,
-                                                    live_allowed), ch, tuple(events), notices, live, live and push)
+                                                    live_allowed, settings), ch, tuple(events), notices, live, live and push)
 
 
 def regime(t: datetime, site: Site, ctx: Optional[Context] = None) -> tuple[Band, Optional[Rule], str]:
@@ -264,12 +265,12 @@ def _hp(policy: Policy, temps: Mapping[str, float], target: float, soon_peak: bo
 
 def guards(want: Wants, snap: Snapshot, mem: Mem, blocked: Mapping[Circuit, str], site: Site,
            band_hi: float) -> dict[Circuit, Want]:
-    """Strongest first: blind (leave it to the thermostat), floor (coldest room near 64 calls the
+    """Strongest first: blind (leave it to the thermostat), floor (coldest room near the floor calls the
     heat pump, or the radiant of a zone it doesn't serve; radiant joins the heat pump per
     `floor_backup`), unusable mid-slot, hi stop at the higher of the band's hi now and at the end
     of the recovery lead."""
     lim = site.limits
-    engage, release = FLOOR_F + lim.floor_lead_f, FLOOR_F + lim.floor_lead_f + lim.floor_release_f
+    engage, release = site.floor_f + lim.floor_lead_f, site.floor_f + lim.floor_lead_f + lim.floor_release_f
     floor = set(mem.floor)
     for z, t in snap.temps.items():
         if isinstance(t, Blind) or t.coldest >= release:
@@ -385,7 +386,8 @@ def _event(now: datetime, kind: str, circuit: str, what: str) -> dict:
 
 
 def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, policy: Policy, mode: str,
-           blocked: Mapping[Circuit, str], ctx: Context, live_allowed: bool = False) -> tuple[str, dict]:
+           blocked: Mapping[Circuit, str], ctx: Context, live_allowed: bool = False,
+           settings: Optional[dict] = None) -> tuple[str, dict]:
     (band, held, why), who, occ = regime(snap.now, site, ctx), ctx.presence, site.occupancy
     zones = {z: ({"temp": round(t.value, 1), "coldest": round(t.coldest, 1), "tier": t.tier.value}
                  if isinstance(t, Reading) else {"blind": t.reason}) for z, t in snap.temps.items()}
@@ -398,6 +400,7 @@ def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, pol
         mode = "rules (dry, live not allowed)" if snap.mode == "live" else "rules (dry)"
     return mode, {
         "control": {"mode": snap.mode, "live_allowed": live_allowed, "writing": not dry_run},
+        "settings": settings or {},
         "band": {"lo": band.lo, "hi": band.hi, "rule": held.value if held else "comfort", "why": why}, "tou": snap.tou, "zones": zones, "circuits": circuits,
         "unusable": dict(blocked),
         "cost": {"usd_per_mmbtu": cost.table(p, econ), "cop": econ.cop, "boiler_eff": econ.boiler_eff,

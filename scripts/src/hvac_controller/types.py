@@ -150,6 +150,7 @@ class Snapshot:
     outdoor_f: Optional[float] = None
     presence: PresenceObs = field(default_factory=lambda: PresenceObs({}))
     erv: ErvObs = field(default_factory=ErvObs)
+    settings: Mapping[str, float] = field(default_factory=dict)   # helper settings, finite numbers only
 
 
 @dataclass(frozen=True)
