@@ -151,7 +151,10 @@ class ControllerApp:
             site = replace(site, occupancy=replace(site.occupancy, away=away, away_default=False))
         site.validate()
         self.logger, self.clock, self.site = logger, clock, site
-        self.live_allowed = not bool(opts.get("dry_run", True))
+        self.live_blocked = old_writer(addon_config)
+        self.live_allowed = not bool(opts.get("dry_run", True)) and self.live_blocked is None
+        if self.live_blocked:
+            logger.warning(f"hvac_controller stays dry: {self.live_blocked}")
         self.push = self.live_allowed and bool(opts.get("notify", False))
         if http is None:
             forecast_fetch = forecast_fetch or http_fetch
@@ -234,7 +237,8 @@ class ControllerApp:
         self._step = "status"
         state, attrs = out.status
         fetch = {"fetch_error": self.forecaster.error if self.forecaster else "no forecast source"}
-        await self.publisher.publish(state, {**attrs, "outlook": {**attrs["outlook"], **fetch},
+        control_ = {**attrs["control"], "live_blocked": self.live_blocked}
+        await self.publisher.publish(state, {**attrs, "control": control_, "outlook": {**attrs["outlook"], **fetch},
                                              "tick": now.isoformat(timespec="seconds")})
         self._step = "idle"
 
@@ -310,6 +314,15 @@ class ControllerApp:
             if self._mirror_error != day:
                 self.logger.warning(f"journal mirror to {self.share_dir} failed: {e!r}")
                 self._mirror_error = day
+
+
+def old_writer(addon_config: dict) -> Optional[str]:
+    """Why live is refused, or None: the old hvac app enabled and not dry writes the same
+    thermostats, and two writers fight every tick."""
+    on = any(a.get("name") == "hvac" and a.get("enabled", True) for a in addon_config.get("apps", []))
+    if on and not (addon_config.get("hvac") or {}).get("dry_run", True):
+        return "the hvac app is enabled and live; disable it or set hvac.dry_run"
+    return None
 
 
 def prune(share_dir: str, today: date, keep_days: int = MIRROR_DAYS) -> list[str]:
