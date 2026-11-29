@@ -4,7 +4,7 @@ Two layers decide what each bar shows:
 
 - The house setting: a Home Assistant light ("Switch LED Bars") made with MQTT discovery, with
   on/off, brightness, a color and an effect dropdown. Its retained state topic is the app's
-  memory, so a restart picks it back up. Off puts the factory indicator back.
+  memory, so a restart picks it back up. Off turns the bars dark.
 - Requests: other apps (or anything on MQTT) ask for a look on some rooms or switches, with a
   priority, e.g. the lights app showing an unhealthy room in red. On each switch the
   highest-priority request wins; with none, the house setting shows. Releasing a request puts
@@ -67,7 +67,7 @@ RED, GREEN, BLUE, WHITE = 0, 85, 170, 255
 # Per-LED parameter values that mean "use the whole-bar parameter".
 SYNC_COLOR, SYNC_INTENSITY = 255, 101
 
-# The factory indicator: what "off" puts back (Inovelli defaults, and this house's settings).
+# Inovelli's factory indicator, used as the defaults for a look's color and level.
 FACTORY_COLOR, FACTORY_ON_INTENSITY, FACTORY_OFF_INTENSITY = BLUE, 33, 1
 
 # Animations the switch firmware runs itself (Zigbee2MQTT led_effect names). "solid" isn't an
@@ -98,7 +98,7 @@ def instance() -> "LedsApp | None":
 class Look:
     """What one bar should show.
 
-    kind: off (factory indicator), bar (one color), alternate (every other switch color_b) or
+    kind: off (bars dark), bar (one color), alternate (every other switch color_b) or
     checker (LEDs alternate color/color_b, flipped on every other switch). effect: "solid" or
     an animation. level: brightness 1-100.
     """
@@ -146,7 +146,7 @@ def parse_color(value) -> int:
 def indicator(look: Look, index: int) -> dict[str, int]:
     """The indicator parameters (Zigbee2MQTT keys) that draw `look` on switch number `index`."""
     if look.kind == "off":
-        color, on, off = FACTORY_COLOR, FACTORY_ON_INTENSITY, FACTORY_OFF_INTENSITY
+        color, on, off = FACTORY_COLOR, 0, 0
     else:
         color = look.color_b if look.kind == "alternate" and index % 2 == 1 else look.color
         on, off = look.level, min(look.level, FACTORY_OFF_INTENSITY)
@@ -251,7 +251,7 @@ class Request:
         {"rooms": ["Kitchen"], "switches": ["Nook Switch"], "effect": "pulse",
          "color": 0 or {"h": 0, "s": 100}, "color_b": 85, "level": 100,
          "priority": 50, "expires_s": 600}
-        effect may be "solid", an animation, a pattern or "off" (the factory indicator).
+        effect may be "solid", an animation, a pattern or "off" (bars dark).
         """
         color_b = data.get("color_b")
         look = look_for(

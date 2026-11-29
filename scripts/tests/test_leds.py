@@ -9,7 +9,8 @@ from src.leds_app import (EFFECTS, OFF, LedsApp, Look, Request, Setting, chunks,
                           desired_groups, indicator, inovelli_color, look_for, notification,
                           notification_payloads, room_of)
 
-FACTORY = indicator(OFF, 0)
+FACTORY = indicator(Look(kind="bar"), 0)
+DARK = indicator(OFF, 0)
 
 
 def device(name, base="zigbee2mqtt-a", ieee=None, model="VZM31-SN", manufacturer="Inovelli",
@@ -18,7 +19,7 @@ def device(name, base="zigbee2mqtt-a", ieee=None, model="VZM31-SN", manufacturer
         base_topic=base, type="Router", ieee_address=ieee or "0x" + name.encode().hex()[:16],
         network_address=1, friendly_name=name, interview_completed=True, interviewing=False,
         supported=True, manufacturer=manufacturer, model_id=model,
-        state=zigbee.ZigBeeDeviceState(properties=dict(FACTORY if props is None else props)),
+        state=zigbee.ZigBeeDeviceState(properties=dict(DARK if props is None else props)),
     )
 
 
@@ -174,10 +175,9 @@ def test_rooms_come_from_switch_names():
     assert room_of(device("Driveway")) == "driveway"
 
 
-def test_off_is_the_factory_indicator():
-    assert FACTORY["ledColorWhenOn"] == FACTORY["ledColorWhenOff"] == 170
-    assert (FACTORY["ledIntensityWhenOn"], FACTORY["ledIntensityWhenOff"]) == (33, 1)
-    assert FACTORY["defaultLed3ColorWhenOn"] == 255 and FACTORY["defaultLed3IntensityWhenOff"] == 101
+def test_off_turns_the_bars_dark():
+    assert (DARK["ledIntensityWhenOn"], DARK["ledIntensityWhenOff"]) == (0, 0)
+    assert DARK["defaultLed3ColorWhenOn"] == 255 and DARK["defaultLed3IntensityWhenOff"] == 101
     assert notification(OFF, 0) is None
 
 
@@ -276,7 +276,8 @@ def test_without_groups_each_switch_gets_one_message_of_changed_parameters(make_
     run(a, lambda: a._set({"state": "ON", "effect": "solid", "color": {"h": 0, "s": 100},
                            "brightness": 33}))
     assert sorted(a._mqtt.sets()) == [
-        (name, {"ledColorWhenOn": 0, "ledColorWhenOff": 0})
+        (name, {"ledColorWhenOn": 0, "ledColorWhenOff": 0, "ledIntensityWhenOn": 33,
+                "ledIntensityWhenOff": 1})
         for name in ("Kitchen Switch A", "Kitchen Switch B", "Nook Switch")]
 
 
@@ -288,16 +289,18 @@ def test_brightness_change_is_one_write_per_switch(make_app):
     assert all(p == {"ledIntensityWhenOn": 10} for _, p in a._mqtt.sets())
 
 
-def test_animation_sets_indicator_then_notification_and_off_restores_both(make_app):
+def test_animation_sets_indicator_then_notification_and_off_darkens_both(make_app):
     a = make_app(house())
     run(a, lambda: a._set({"state": "ON", "effect": "chase", "color": {"h": 120, "s": 100}}))
     nook = [p for n, p in a._mqtt.sets() if n == "Nook Switch"]
-    assert nook[0] == {"ledColorWhenOn": 85, "ledColorWhenOff": 85, "ledIntensityWhenOn": 100}
+    assert nook[0] == {"ledColorWhenOn": 85, "ledColorWhenOff": 85, "ledIntensityWhenOn": 100,
+                       "ledIntensityWhenOff": 1}
     assert nook[1]["led_effect"]["effect"] == "chase" and len(nook) == 2
     a._mqtt.clear()
     run(a, lambda: a._set({"state": "OFF"}))
     nook = [p for n, p in a._mqtt.sets() if n == "Nook Switch"]
-    assert nook[0] == {"ledColorWhenOn": 170, "ledColorWhenOff": 170, "ledIntensityWhenOn": 33}
+    assert nook[0] == {"ledColorWhenOn": 170, "ledColorWhenOff": 170, "ledIntensityWhenOn": 0,
+                       "ledIntensityWhenOff": 0}
     assert nook[1]["led_effect"]["effect"] == "clear_effect" and len(nook) == 2
 
 
@@ -423,7 +426,7 @@ def test_without_saved_values_unreported_parameters_are_written(make_app):
     run(a, lambda: a._schedule_reconcile(0))
     sets = a._mqtt.sets()
     assert [len(p) for _, p in sets] == [8, 8, 8, 8]
-    assert {k: v for _, p in sets for k, v in p.items()} == FACTORY
+    assert {k: v for _, p in sets for k, v in p.items()} == DARK
 
 
 def test_a_report_overrides_the_saved_value(make_app):
@@ -448,7 +451,8 @@ def test_unreadable_indicator_file_is_ignored(make_app):
 def test_house_color_change_goes_to_groups_then_reads_back(make_app):
     a = make_app(network(3), groups="desired")
     run(a, lambda: a._set({"state": "ON", "color": {"h": 0, "s": 100}}))
-    red = {"ledColorWhenOn": 0, "ledColorWhenOff": 0, "ledIntensityWhenOn": 100}
+    red = {"ledColorWhenOn": 0, "ledColorWhenOff": 0, "ledIntensityWhenOn": 100,
+           "ledIntensityWhenOff": 1}
     for base in ("zigbee2mqtt-a", "zigbee2mqtt-b"):
         assert a._mqtt.messages(base) == [
             ("leds_all/set", red),
@@ -474,7 +478,7 @@ def test_a_room_request_keeps_its_keys_off_that_networks_group(make_app):
     run(a, lambda: (a.request("health", {"switches": ["S00"], "color": 85}),
                     a._set({"state": "ON", "color": {"h": 0, "s": 100}})))
     a_msgs = a._mqtt.messages("zigbee2mqtt-a")
-    assert a_msgs[0] == ("leds_all/set", {"ledIntensityWhenOn": 100})
+    assert a_msgs[0] == ("leds_all/set", {"ledIntensityWhenOn": 100, "ledIntensityWhenOff": 1})
     assert ("S00/set", {"ledColorWhenOn": 85, "ledColorWhenOff": 85}) in a_msgs
     assert ("S01/set", {"ledColorWhenOn": 0, "ledColorWhenOff": 0}) in a_msgs
     assert [n for n, _ in a._mqtt.messages("zigbee2mqtt-b")] == ["leds_all/set", "leds_all/get"]
@@ -486,7 +490,7 @@ def test_alternate_uses_even_and_odd_groups(make_app):
     run(a, lambda: a._set({"state": "ON", "effect": "christmas_alternate"}))
     for base in ("zigbee2mqtt-a", "zigbee2mqtt-b"):
         sets = [(n, p) for n, p in a._mqtt.messages(base) if n.endswith("/set")]
-        assert sets == [("leds_all/set", {"ledIntensityWhenOn": 100}),
+        assert sets == [("leds_all/set", {"ledIntensityWhenOn": 100, "ledIntensityWhenOff": 1}),
                         ("leds_even/set", {"ledColorWhenOn": 0, "ledColorWhenOff": 0}),
                         ("leds_odd/set", {"ledColorWhenOn": 85, "ledColorWhenOff": 85})]
     assert [a._current(d)["ledColorWhenOn"] for d in a._switches()] == [0, 85] * 6
@@ -496,7 +500,7 @@ def test_checker_writes_per_led_colors_to_even_and_odd_in_chunks(make_app):
     a = make_app(network(6), groups="desired")
     run(a, lambda: a._set({"state": "ON", "effect": "christmas_checker"}))
     sets = [(n, len(p)) for n, p in a._mqtt.messages("zigbee2mqtt-a") if n.endswith("/set")]
-    assert sets == [("leds_all/set", 3), ("leds_even/set", 8), ("leds_even/set", 6),
+    assert sets == [("leds_all/set", 4), ("leds_even/set", 8), ("leds_even/set", 6),
                     ("leds_odd/set", 8), ("leds_odd/set", 6)]
     gets = [n for n, _ in a._mqtt.messages("zigbee2mqtt-a") if n.endswith("/get")]
     assert len(gets) == 5
