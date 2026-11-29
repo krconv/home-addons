@@ -59,9 +59,9 @@ def test_site_rejects_a_hold_that_leaves_the_coldest_room_under_the_floor():
 
 
 def test_cold_zone_calls_the_heat_pump_and_names_the_rule():
-    out = run(snap(temps={"WEST": reading(67.5)}))
+    out = run(snap(temps={"FIRST": reading(67.5)}))
     assert out.wants["HP"].on and out.wants["HP"].rule is Rule.CALL
-    assert "WEST" in out.wants["HP"].why
+    assert "FIRST" in out.wants["HP"].why
     bounded(out)
 
 
@@ -133,8 +133,8 @@ def test_floor_guard_has_hysteresis():
 
 
 def test_hi_stop_turns_a_circuit_off():
-    mem = run(snap(temps={"WEST": reading(66.5)})).mem
-    out = run(snap(now=DAY + timedelta(minutes=1), temps={"WEST": reading(66.5), "EAST": reading(71.2)}), mem)
+    mem = run(snap(temps={"FIRST": reading(66.5)})).mem
+    out = run(snap(now=DAY + timedelta(minutes=1), temps={"FIRST": reading(66.5), "EAST": reading(71.2)}), mem)
     assert not out.wants["HP"].on and out.wants["HP"].rule is Rule.HI_STOP
 
 
@@ -169,8 +169,8 @@ def test_one_radiant_at_a_time():
 
 
 def test_policy_decision_holds_for_the_slot_and_is_idempotent():
-    out = run(snap(temps={"WEST": reading(67.5)}))
-    later = run(snap(now=DAY + timedelta(minutes=5), temps={"WEST": reading(68.6)}), out.mem)
+    out = run(snap(temps={"FIRST": reading(67.5)}))
+    later = run(snap(now=DAY + timedelta(minutes=5), temps={"FIRST": reading(68.6)}), out.mem)
     assert later.wants["HP"].on and later.switches == ()
 
 
@@ -217,7 +217,7 @@ def test_off_that_was_not_writing_writes_nothing():
     ("live", False, False, "rules (dry, live not allowed)"),
 ])
 def test_mode_and_the_gate_decide_live_per_tick(mode, allowed, live, state):
-    s = snap(mode=mode, temps={"WEST": reading(67.5)})
+    s = snap(mode=mode, temps={"FIRST": reading(67.5)})
     out = control.step(s, Mem(), SITE, allowed, push=True)
     assert out.live is live and out.push is live and out.mem.live is live and out.status[0] == state
     assert out.status[1]["control"] == {"mode": mode, "live_allowed": allowed, "writing": live}
@@ -227,7 +227,7 @@ def test_mode_and_the_gate_decide_live_per_tick(mode, allowed, live, state):
 
 
 def test_a_mode_change_takes_effect_on_the_next_tick():
-    s = snap(temps={"WEST": reading(67.5)})
+    s = snap(temps={"FIRST": reading(67.5)})
     dry = control.step(s, Mem(), SITE, True)
     live = control.step(replace(s, now=DAY + timedelta(minutes=1), mode="live"), dry.mem, SITE, True)
     assert not dry.live and live.live and [x.source for x in live.switches] == ["HP"]
@@ -239,7 +239,7 @@ def test_a_mode_change_takes_effect_on_the_next_tick():
 
 
 def test_leaving_live_with_the_gate_shut_writes_nothing():
-    s = snap(temps={"WEST": reading(67.5)})
+    s = snap(temps={"FIRST": reading(67.5)})
     out = control.step(s, Mem(live=True), SITE, False)
     assert not out.live and out.switches == ()
 
@@ -257,7 +257,7 @@ def test_a_floor_zone_climbing_off_its_low_waits_for_twice_the_backup_delay():
 
 
 def test_live_reconcile_waits_for_the_poll_and_caps_sends():
-    s = snap(temps={"WEST": reading(67.5)})
+    s = snap(temps={"FIRST": reading(67.5)})
     out = run(s, dry_run=False)
     assert [x.source for x in out.switches] == ["HP"]
     soon = run(replace(s, now=DAY + timedelta(minutes=3)), out.mem, dry_run=False)
@@ -302,3 +302,11 @@ def test_sense_fuses_rooms_prefers_settled_airthings_and_falls_back_to_the_therm
     assert sense.read({k: v for k, v in st.items() if "controller_mode" not in k}, now, SITE).mode == "dry"
     moving = {**st, "input_select.airthings_location": _state("Main bedroom", now - timedelta(minutes=30))}
     assert sense.read(moving, now, SITE).temps["EAST"].value == 67.0
+
+
+def test_a_cool_north_bedroom_alone_does_not_run_the_heat_pump_but_its_floor_does():
+    """11-29: an hour's call for the north bedroom left it at 66.9 with East at 70.4."""
+    out = run(snap(temps={"WEST": reading(66.7)}))
+    assert not out.wants["HP"].on and not out.wants["RAD_WEST"].on
+    out = run(snap(temps={"WEST": reading(64.9)}))
+    assert out.wants["HP"].on and out.wants["HP"].rule is Rule.FLOOR

@@ -20,7 +20,7 @@ from . import cost, equipment, erv, forecast, notify, presence
 from .erv import ErvIntent
 from .forecast import Forecast
 from .site import Site, tuned
-from .types import (CIRCUITS, RADIANT, SERVES, Band, Blind, Circuit, Mem, Outlook, Policy, Presence, Reading,
+from .types import (CIRCUITS, HP_COMFORT, RADIANT, SERVES, Band, Blind, Circuit, Mem, Outlook, Policy, Presence, Reading,
                     Rule, Snapshot, Step, Switch, TouBand, Want)
 
 Wants = Mapping[Circuit, Want]
@@ -252,7 +252,7 @@ def _hp(policy: Policy, temps: Mapping[str, float], target: float, soon_peak: bo
     instead of finishing its minimum run."""
     if blocked:
         return Want(False, Rule.UNUSABLE, f"{blocked}: radiant backs it up")
-    zs = {z: temps[z] for z in SERVES["HP"] if z in temps}
+    zs = {z: temps[z] for z in HP_COMFORT if z in temps}
     if not zs:
         return Want(False, Rule.SATISFIED, "no zone reading")
     z = min(zs, key=zs.get)
