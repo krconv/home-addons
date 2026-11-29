@@ -19,6 +19,7 @@ AWAY = PresenceObs({K: "not_home", M: "not_home"})
 TUE = datetime(2026, 12, 1)      # weekday: Mid-peak 06-15, On-peak 15-20
 SAT = datetime(2026, 12, 5)
 COOL = {z: reading(66.5) for z in ZONES}
+CHARGED = {z: reading(67.6) for z in ZONES}
 
 
 def away_mem(t, **kw) -> Mem:
@@ -116,14 +117,21 @@ def test_trip_mode_is_skipped_for_a_near_return_a_return_under_way_or_anyone_hom
 
 
 def test_a_return_time_ends_the_trip_its_lead_before_the_return():
-    ret = SAT.replace(day=6, hour=21)
+    ret = SAT.replace(day=6, hour=17)
     who = replace(AWAY, return_at=ret)
     assert tick(ret - timedelta(hours=3, minutes=1), who=who, mem=in_trip(ret)).mem.trip["since"]
     out = tick(ret - timedelta(hours=3), who=who, mem=in_trip(ret))
     assert not out.mem.trip["since"] and out.wants["HP"].rule is Rule.CALL
-    assert trip_events(out) == [(presence.TRIP_END, "recover for Sun 21:00 from 18:00")]
+    assert trip_events(out) == [(presence.TRIP_END, "recover for Sun 17:00 from 14:00")]
     cold = tick(ret - timedelta(hours=4, minutes=30), who=who, mem=in_trip(ret), outdoor=5.0)
     assert not cold.mem.trip["since"]       # 3 h plus the 1.5 h cold-night extra
+
+
+def test_a_return_in_the_night_band_keeps_the_trip_through_the_evening():
+    ret = SAT.replace(day=6, hour=21, minute=30)
+    who = replace(AWAY, return_at=ret)
+    assert tick(ret - timedelta(hours=3), who=who, mem=in_trip(ret)).mem.trip["since"]
+    assert tick(ret - timedelta(minutes=5), who=who, mem=in_trip(ret)).mem.trip["since"]
 
 
 def test_a_trip_return_in_on_peak_recovers_before_the_peak_and_never_starts_on_peak():
@@ -206,23 +214,24 @@ def test_trip_mode_survives_a_restart(tmp_path):
 
 def test_a_mild_on_peak_at_home_coasts_from_the_pre_peak_charge():
     t = TUE.replace(hour=16)
-    mild = tick(t, who=HOME, outdoor=30.0)
+    mild = tick(t, who=HOME, outdoor=30.0, temps=CHARGED)
     assert not mild.wants["HP"].on and mild.wants["HP"].rule is Rule.PEAK_COAST
-    assert mild.status[1]["band"]["lo"] == 65.0 and mild.status[1]["band"]["rule"] == "policy.peak_coast"
+    assert tick(t, who=HOME, outdoor=30.0).wants["HP"].on       # under the coast low of 67
+    assert mild.status[1]["band"]["lo"] == 67.0 and mild.status[1]["band"]["rule"] == "policy.peak_coast"
     assert mild.status[1]["outlook"]["coast"] and mild.status[1]["outlook"]["peak_low_f"] == 30.0
-    assert not tick(t.replace(hour=18, minute=45), who=HOME, outdoor=30.0).wants["HP"].on
+    assert not tick(t.replace(hour=18, minute=45), who=HOME, outdoor=30.0, temps=CHARGED).wants["HP"].on
     for cold in (15.0, 2.0):
-        out = tick(t, who=HOME, outdoor=cold)
+        out = tick(t, who=HOME, outdoor=cold, temps=CHARGED)
         assert out.wants["HP"].rule is Rule.CALL and out.status[1]["band"]["lo"] == 68.0, cold
-    assert tick(t, who=HOME).wants["HP"].rule is Rule.CALL    # no temperature at all: no coast
+    assert tick(t, who=HOME, temps=CHARGED).wants["HP"].rule is Rule.CALL    # no temperature at all: no coast
 
 
 def test_the_coast_reads_the_coldest_of_now_and_the_rest_of_the_peak():
     t = TUE.replace(hour=15, minute=10)
     cold_evening = fc(t, temp=lambda h: 30.0 if h.hour < 18 else 12.0)
-    assert tick(t, who=HOME, outdoor=30.0, fc=cold_evening).wants["HP"].rule is Rule.CALL
+    assert tick(t, who=HOME, outdoor=30.0, fc=cold_evening, temps=CHARGED).wants["HP"].rule is Rule.CALL
     after_peak = fc(t, temp=lambda h: 30.0 if h.hour <= 20 else 0.0)
-    assert tick(t, who=HOME, outdoor=30.0, fc=after_peak).wants["HP"].rule is Rule.PEAK_COAST
+    assert tick(t, who=HOME, outdoor=30.0, fc=after_peak, temps=CHARGED).wants["HP"].rule is Rule.PEAK_COAST
     assert tick(t, who=HOME, outdoor=14.0, fc=fc(t, temp=40.0)).wants["HP"].rule is Rule.CALL
 
 

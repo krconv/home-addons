@@ -77,7 +77,7 @@ def context(snap: Snapshot, mem: Mem, site: Site, fc: Optional[Forecast], events
     back, tess = presence.returning(snap.presence, now, mem.trip.get("tess"), site.occupancy)
     since, mem_t, why = presence.trip(p, back, now, mem.trip, on_peak(now, now, snap.tou, site),
                                       policy.trip_recover_h + extra, site.occupancy,
-                                      (site.limits.trip_decide, site.comfort.day_start))
+                                      (site.limits.trip_decide, site.comfort.day_start), site.comfort.day_end)
     mem.trip = {**mem_t, "tess": tess}
     if why:
         events.append({"t": now.isoformat(timespec="seconds"), "kind": "presence", "away": p.away,

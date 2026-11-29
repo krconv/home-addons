@@ -75,7 +75,7 @@ def returning(obs: PresenceObs, now: datetime, tess: Optional[list], cfg: Occupa
 
 
 def trip(p: Presence, back: Optional[str], now: datetime, mem: dict, on_peak: bool, lead_h: float,
-         cfg: Occupancy, window: tuple[time, time]) -> tuple[Optional[str], dict, Optional[str]]:
+         cfg: Occupancy, window: tuple[time, time], day_end: time) -> tuple[Optional[str], dict, Optional[str]]:
     """(trip since or None, the next trip Mem, why it started or ended this tick).
 
     Decided once a morning, at the first tick inside `window`: still away, nobody on the way back
@@ -85,7 +85,8 @@ def trip(p: Presence, back: Optional[str], now: datetime, mem: dict, on_peak: bo
     since, decided, today = mem.get("since"), mem.get("decided"), now.date().isoformat()
     why = None
     if since:
-        lead_at = p.return_at - timedelta(hours=lead_h) if p.return_at else None
+        due = _comfort_from(p.return_at, window[1], day_end) if p.return_at else None
+        lead_at = due - timedelta(hours=lead_h) if due else None
         if not p.away:
             since, why = None, f"{p.why}: home rules"
         elif on_peak:
@@ -101,6 +102,14 @@ def trip(p: Presence, back: Optional[str], now: datetime, mem: dict, on_peak: bo
             since = now.isoformat(timespec="seconds")
             why = f"away at {now:%H:%M}, " + (f"back {p.return_at:%a %H:%M}" if p.return_at else "no return time")
     return since, {**mem, "since": since, "decided": decided}, why
+
+
+def _comfort_from(t: datetime, day_start: time, day_end: time) -> datetime:
+    """A return in the night band needs no recovery before the next morning."""
+    if day_start <= t.time() < day_end:
+        return t
+    day = t.date() + timedelta(days=1) if t.time() >= day_end else t.date()
+    return datetime.combine(day, day_start, t.tzinfo)
 
 
 def _co2_samples(obs: PresenceObs, now: datetime, mem: dict, cfg: Occupancy) -> tuple[list, str]:

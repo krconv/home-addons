@@ -54,7 +54,7 @@ class Comfort:
     night_lo: float = 65.0          # floor + 1: the app acts before the thermostat hold does
     basement_f: float = 65.0        # no heat pump down there: radiant holds this day and night, home or away
     peak_start: time = time(15, 0)  # weekday On-peak start; only "is it soon" is read from it
-    coast_lo: float = 65.0          # the low while someone home coasts through a mild On-peak
+    coast_lo: float = 67.0          # the low while someone home coasts through a mild On-peak; 65 missed 6 h at -15 in the sim
 
 
 @dataclass(frozen=True)
