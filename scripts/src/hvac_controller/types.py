@@ -24,6 +24,10 @@ SERVES: Mapping[Circuit, tuple[Zone, ...]] = {
     "RAD_FIRST": ("FIRST",),
     "RAD_BASEMENT": ("BASEMENT",),
 }
+# The zones the heat pump's comfort call follows. Its air barely reaches the West wing's north
+# bedroom (an hour's run on 11-29 left it at 66.9 with East at 70.4), so chasing it overheats the
+# rest; only the floor guard calls the heat pump for WEST.
+HP_COMFORT: tuple[Zone, ...] = ("EAST", "FIRST")
 
 TouBand = Literal["Off-peak", "Mid-peak", "On-peak"]
 
