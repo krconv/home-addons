@@ -25,7 +25,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Awaitable, Callable, Optional, Protocol
 
-from . import control, notify, sense
+from . import control, dashboard, notify, sense
 from .forecast import Fetch, OpenMeteo, http_fetch
 from .site import SITE, Site
 from .types import Band, Mem, Notice, Reading, Step, Switch
@@ -87,13 +87,16 @@ class Reader:
 
 
 class StatusPublisher:
-    """Writes one entity: the controller's own status sensor."""
+    """Writes only the controller's own entities: the status sensor and the flat dashboard
+    sensors under its prefix."""
 
-    def __init__(self, post: Post, entity: str):
-        self._post, self._path = post, f"/states/{entity}"
+    def __init__(self, post: Post, status: str, prefix: str):
+        self._post, self._status, self._prefix = post, status, prefix
 
     async def publish(self, state: str, attributes: dict) -> None:
-        await self._post(self._path, {"state": state, "attributes": attributes})
+        await self._post(f"/states/{self._status}", {"state": state, "attributes": attributes})
+        for entity, (s, attrs) in dashboard.sensors(state, attributes, self._prefix).items():
+            await self._post(f"/states/{entity}", {"state": s, "attributes": attrs})
 
 
 class Sender:
@@ -158,7 +161,7 @@ class ControllerApp:
         self._mirror_error: Optional[date] = None
         http = http if http is not None else RestHttp.from_env()
         self.reader = Reader(http.get)
-        self.publisher = StatusPublisher(http.post, site.status)
+        self.publisher = StatusPublisher(http.post, site.status, site.sensors)
         self.sender = Sender(http.post, site, logger) if self.live_allowed else None
         self.root_dir = state_dir
         self.state_dir = os.path.join(state_dir, "live" if self.live_allowed else "shadow")

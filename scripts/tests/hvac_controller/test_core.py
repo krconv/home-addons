@@ -271,7 +271,7 @@ def test_sense_fuses_rooms_prefers_settled_airthings_and_falls_back_to_the_therm
         "input_select.hvac_controller_mode": _state("Live", now),
     }
     s = sense.read(st, now, SITE)
-    assert s.temps["EAST"] == Reading(66.5, 65.0, Tier.ROOM, ("Main bedroom", "South bedroom"))
+    assert s.temps["EAST"] == Reading(66.5, 65.0, Tier.ROOM, ("Main bedroom", "South bedroom"), "Main bedroom")
     assert s.temps["WEST"].tier is Tier.THERMOSTAT and s.temps["WEST"].coldest == 66.0
     assert s.temps["FIRST"].rooms == ("Nook",)
     assert isinstance(s.temps["BASEMENT"], Blind)

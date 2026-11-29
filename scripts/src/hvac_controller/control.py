@@ -144,7 +144,7 @@ def step(snap: Snapshot, mem: Mem, site: Site, live_allowed: bool = False, polic
     events += overrides(want, snap, mem, site, dry_run)
     switches = reconcile(want, snap, mem, site, dry_run)
     ch = equipment.ch_setpoint(snap, mem, site, dry_run)
-    notices = notify.update(notify.conditions(snap, mem, site), snap.now, mem)
+    notices = notify.update(notify.conditions(snap, mem, site), snap.now, mem, live and push)
     return Step(want, switches, mem, status(snap, want, mem, site, dry_run, policy, "rules", blocked, ctx,
                                                     live_allowed, settings), ch, tuple(events), notices, live, live and push)
 
@@ -389,7 +389,8 @@ def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, pol
            blocked: Mapping[Circuit, str], ctx: Context, live_allowed: bool = False,
            settings: Optional[dict] = None) -> tuple[str, dict]:
     (band, held, why), who, occ = regime(snap.now, site, ctx), ctx.presence, site.occupancy
-    zones = {z: ({"temp": round(t.value, 1), "coldest": round(t.coldest, 1), "tier": t.tier.value}
+    zones = {z: ({"temp": round(t.value, 1), "coldest": round(t.coldest, 1), "coldest_room": t.coldest_room,
+                  "tier": t.tier.value}
                  if isinstance(t, Reading) else {"blind": t.reason}) for z, t in snap.temps.items()}
     circuits = {c: {"on": w.on, "setpoint": site.thermostats[c].setpoint(w.on), "rule": w.rule.value, "why": w.why}
                 | ({"override": mem.override[c]} if c in mem.override else {})
@@ -407,14 +408,19 @@ def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, pol
                  "propane_gal": p.propane_gal,
                  "propane_source": f"default: {site.propane_price} missing" if p.propane_default else site.propane_price,
                  "missing_rates": sorted(set(site.rates) - set(p.kwh))},
-        "boiler": {"power": {True: "on", False: "off", None: "unavailable"}[b.power], "ch_f": b.ch_f,
-                   "ch_plan_f": site.boiler.ch_f, "ch_reasserted": mem.ch_at},
+        "boiler": {"power": {True: "on", False: "off", None: "unavailable"}[b.power], "burner": b.burner,
+                   "ch_f": b.ch_f, "ch_plan_f": site.boiler.ch_f, "ch_reasserted": mem.ch_at,
+                   "on_plan": None if b.ch_f is None else abs(b.ch_f - site.boiler.ch_f) <= site.boiler.tolerance_f},
         "heat_pump": {"compressor": snap.hp.compressor, "power_w": snap.hp.power_w,
                       "lockout": mem.lockout or {"state": "normal"}},
         "floor_guard": list(mem.floor), "radiant_backup": dict(mem.backup), "policy": asdict(policy), "outdoor": snap.outdoor_f,
         "erv": ctx.erv.status(),
-        "notify": {k: {"since": e["since"], "sent": e["sent"]} for k, e in mem.notify.items()},
+        "notify": {k: {"since": e["since"], "sent": e["sent"]}
+                   | ({"title": e.get("title"), "message": e.get("message"), "pushed": bool(e.get("pushed"))}
+                      if e["sent"] else {})
+                   for k, e in mem.notify.items()},
         "presence": {"state": "away" if who.away else "home", "rule": who.rule, "why": who.why,
+                     "away_since": mem.presence.get("away_since"),
                      "return_at": who.return_at.isoformat(timespec="minutes") if who.return_at else None,
                      "away_band": {"lo": occ.away.lo, "hi": occ.away.hi, "default": occ.away_default},
                      "trip": {"on": ctx.trip is not None, "since": ctx.trip, "decided": mem.trip.get("decided"),

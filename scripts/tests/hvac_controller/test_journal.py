@@ -91,6 +91,6 @@ def test_live_notices_need_the_notify_option_and_go_to_both_phones_when_nobody_i
                                   for key in ("sensor:WEST", "sensor:FIRST"))
     journal = _lines(app.log_path)
     calls = [j for j in journal if j["kind"] == "call"]
-    assert len(calls) == len(CoreApi.posts) - 1   # every service call, not the status
+    assert len(calls) == len([p for p, _ in CoreApi.posts if p.startswith("/api/services/")])
     asyncio.run(app.tick())
     assert len([p for p, _ in CoreApi.posts if "/notify/" in p]) == 4   # at most once per episode

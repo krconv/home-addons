@@ -30,6 +30,7 @@ from tests.hvac.sim.scenarios import CALIBRATED, Scenario, Weather
 FLOOR = 64.0
 SETPOINT_RANGE = (64, 75)
 STATUS = "sensor.hvac_controller_status"
+SENSORS = "sensor.hvac_controller_"
 MODE = "input_select.hvac_controller_mode"
 # The weather fixture covers 11-16..11-23; the controller runs after the lab's test weeks ended,
 # so the same weekdays two weeks later replay it.
@@ -143,7 +144,7 @@ class FakeHttp:
 
     async def post(self, path: str, body: dict):
         self.posts.append((self.world.now, path, json.loads(json.dumps(body, default=str))))
-        if self.spy and path != f"/states/{STATUS}":
+        if self.spy and not path.startswith(f"/states/{SENSORS}"):
             self.violations.append((self.world.now, path, body))
             raise AssertionError(f"dry run posted {path}")
         if path.startswith("/states/"):

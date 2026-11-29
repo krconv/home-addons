@@ -63,8 +63,9 @@ def _radiant_need(snap: Snapshot, mem: Mem, site: Site) -> Optional[str]:
     return f"floor guard on {', '.join(floor)}" if floor else None
 
 
-def update(conds: list[Condition], now: datetime, mem: Mem) -> tuple[Notice, ...]:
-    """Advance every episode one tick; return the notices that cross their debounce now."""
+def update(conds: list[Condition], now: datetime, mem: Mem, push: bool = False) -> tuple[Notice, ...]:
+    """Advance every episode one tick; return the notices that cross their debounce now. An
+    episode keeps its notice, and whether it went to the phones (`push`), for the status."""
     live = {c.key: c for c in conds}
     eps, out = dict(mem.notify), []
     iso = now.isoformat(timespec="seconds")
@@ -81,7 +82,7 @@ def update(conds: list[Condition], now: datetime, mem: Mem) -> tuple[Notice, ...
     for key, c in live.items():
         e = eps.setdefault(key, {"since": iso, "sent": None, "clear": None})
         if not e["sent"] and now - datetime.fromisoformat(e["since"]) >= timedelta(minutes=c.debounce_min):
-            e["sent"] = iso
+            e.update(sent=iso, title=c.title, message=c.message, pushed=push)
             out.append(Notice(key, c.title, c.message))
     mem.notify = eps
     return tuple(out)

@@ -116,7 +116,8 @@ def fuse_zone(zone: Zone, states: RawStates, now: datetime, site: Site,
         if v is not None:
             rooms[room.name] = v
     if rooms:
-        return Reading(round(mean(rooms.values()), 2), min(rooms.values()), Tier.ROOM, tuple(rooms))
+        coldest = min(rooms, key=rooms.get)
+        return Reading(round(mean(rooms.values()), 2), rooms[coldest], Tier.ROOM, tuple(rooms), coldest)
     t = tstats[cfg.thermostat]
     spec = site.thermostats[cfg.thermostat]
     if t.reading is not None and lim.plausible_f[0] <= t.reading <= lim.plausible_f[1]:

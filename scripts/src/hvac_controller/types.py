@@ -44,6 +44,7 @@ class Reading:
     coldest: float
     tier: Tier
     rooms: tuple[str, ...]
+    coldest_room: Optional[str] = None   # which room `coldest` is, on the room tier
 
 
 @dataclass(frozen=True)

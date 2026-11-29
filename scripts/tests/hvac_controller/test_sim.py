@@ -4,12 +4,15 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
+from src.hvac_controller import dashboard
 from src.hvac_controller.app import ControllerApp
 from tests.hvac.sim import fake_ha
 from tests.hvac.sim.house import House
 from tests.hvac_controller.sim import (CO2_OUT, COMFORT_F, FLOOR, PERSONS, START, STATUS, TARIFF, Agenda, CtlScenario,
                                        FakeHttp, Feed, Front, bounded_problems, capacity_min, comfort_missed,
                                        controller_service_calls, living_mean, room_min, simulate, standing_problems)
+
+OWN = {f"/states/{STATUS}"} | {f"/states/sensor.hvac_controller_{k}" for k in dashboard.SENSORS}
 
 
 @pytest.fixture(scope="module")
@@ -35,8 +38,8 @@ def test_spy_refuses_any_dry_run_service_call():
 
 def test_shadow_twin_controller_writes_only_its_status(shadow):
     assert shadow.violations == []
-    assert {p for _, p, _ in shadow.posts} == {f"/states/{STATUS}"}
-    assert len(shadow.posts) == len(shadow.rows)
+    assert {p for _, p, _ in shadow.posts} == OWN
+    assert len([p for _, p, _ in shadow.posts if p == f"/states/{STATUS}"]) == len(shadow.rows)
     assert shadow.world_commands, "the live baseline kept heating"
     assert shadow.rows[-1]["status"] == "rules (dry)"
 
@@ -100,7 +103,7 @@ def test_boiler_reboot_is_reasserted_live_and_journaled_dry(tmp_path):
     assert len(writes) == 1 and reboot < writes[0][0] <= reboot + timedelta(minutes=2), writes
     assert live.rows[-1]["ch_setpoint"] == 110.3 and bounded_problems(live) == []
     dry = simulate(CtlScenario("reboot_dry", mode="shadow", hours=8, boiler_reboot_h=3), str(tmp_path / "dry"))
-    assert dry.violations == [] and {p for _, p, _ in dry.posts} == {f"/states/{STATUS}"}
+    assert dry.violations == [] and {p for _, p, _ in dry.posts} == OWN
     intents = [j for j in dry.journal if j.get("rule") == "boiler.reassert_ch"]
     assert len(intents) == 1 and intents[0]["dry_run"] and intents[0]["observed"] == 99.5
     assert dry.rows[-1]["ch_setpoint"] == 99.5
@@ -233,7 +236,7 @@ def test_shadow_with_forecast_and_occupancy_writes_only_its_status(tmp_path):
     ag = Agenda(away=[(K, 4, 10), (M, 4, 10)], return_h=10)
     res = simulate(CtlScenario("shadow_d3", mode="shadow", hours=16, feed=Feed(outage=(6, 12)), agenda=ag),
                    str(tmp_path))
-    assert res.violations == [] and {p for _, p, _ in res.posts} == {f"/states/{STATUS}"}
+    assert res.violations == [] and {p for _, p, _ in res.posts} == OWN
     kinds = {j["kind"] for j in res.journal}
     assert {"presence", "forecast", "intent", "sample"} <= kinds
 

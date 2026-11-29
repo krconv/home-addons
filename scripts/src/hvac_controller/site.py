@@ -166,6 +166,7 @@ class Site:
     phones: Mapping[str, str] = field(default_factory=dict)   # person -> notify service, for live notices
     helpers: Mapping[str, str] = field(default_factory=dict)  # setting -> input_number; see `tuned`
     floor_f: float = FLOOR_F       # what the floor guard protects; `tuned` raises it from a helper
+    sensors: str = "sensor.hvac_controller_"   # prefix of the flat sensors for the dashboard
     # zone.home; a site constant so a forecast never needs Home Assistant to answer first.
     location: tuple[float, float] = (43.2012, -71.6099)
     # What the live baseline (the hvac app) writes: heat at these setpoints, and East off on-peak
