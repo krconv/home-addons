@@ -54,6 +54,7 @@ class Comfort:
     night_lo: float = 65.0          # floor + 1: the app acts before the thermostat hold does
     basement_f: float = 65.0        # no heat pump down there: radiant holds this day and night, home or away
     peak_start: time = time(15, 0)  # weekday On-peak start; only "is it soon" is read from it
+    coast_lo: float = 67.0          # the low while someone home coasts through a mild On-peak; 65 missed 6 h at -15 in the sim
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,7 @@ class Limits:
     lockout_min: float = 10.0       # ... continuously, before the heat pump counts as locked out
     lockout_notify_min: float = 30.0   # minutes of that evidence before the lockout notice
     override_clear: time = time(4, 0)  # a manual override is honored until it reverts or this time
+    trip_decide: time = time(2, 30)    # still away at the first tick from here to day start: trip mode
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,10 @@ class Occupancy:
     # Kodey hasn't picked an away band; the app shows this one as a default until he does.
     away: Band = Band(65.0, 67.0)
     away_default: bool = True
+    trip_return_beyond_h: float = 12.0   # a return time further off than this doesn't stop a trip
+    eta_within_h: float = 2.0            # a car ETA this close, with the car closing in, is a return under way
+    towards_within_km: float = 60.0      # ... as is the nearest person heading home from inside this
+    tess_move_km: float = 0.2            # car moves smaller than this don't change its direction
 
 
 @dataclass(frozen=True)
@@ -153,6 +159,10 @@ class Site:
     radon_flag: str = ""
     erv_exhaust_out: str = ""
     boiler_burner: str = ""
+    tess_eta: str = ""
+    tess_tracker: str = ""
+    nearest_distance: str = ""     # feet
+    nearest_direction: str = ""
     phones: Mapping[str, str] = field(default_factory=dict)   # person -> notify service, for live notices
     # zone.home; a site constant so a forecast never needs Home Assistant to answer first.
     location: tuple[float, float] = (43.2012, -71.6099)
@@ -186,7 +196,8 @@ class Site:
             self.enabled, self.tou_band, self.airthings_temp, self.airthings_location, self.outdoor,
             self.hp_compressor, self.hp_power, self.boiler_power, self.boiler_ch, self.propane_price,
             *self.rates.values(), *self.persons, self.co2, self.erv_mode, self.return_time, self.erv_automation,
-            self.radon_flag, self.erv_exhaust_out, self.boiler_burner} - {""})
+            self.radon_flag, self.erv_exhaust_out, self.boiler_burner, self.tess_eta, self.tess_tracker,
+            self.nearest_distance, self.nearest_direction} - {""})
 
 
 SITE = Site(
@@ -227,6 +238,10 @@ SITE = Site(
     radon_flag="binary_sensor.safety_high_radon_active",
     erv_exhaust_out="sensor.attic_erv_exhaust_output_temperature",
     boiler_burner="binary_sensor.boiler_burner",
+    tess_eta="sensor.tess_arrival_time",
+    tess_tracker="device_tracker.tess_location_tracker",
+    nearest_distance="sensor.home_nearest_distance",
+    nearest_direction="sensor.home_nearest_direction_of_travel",
     phones={"person.kodey_converse": "notify.mobile_app_kodeys_iphone",
             "person.maddy_converse": "notify.mobile_app_madelyns_iphone"},
 )

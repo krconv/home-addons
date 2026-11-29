@@ -4,12 +4,16 @@ The policy decides once per circuit per slot; guards run every tick on measured 
 outrank it, so wrong policy numbers cost money but cannot leave a zone cold. The forecast and
 presence only choose the band and how early to chase it; a band can't go under 65 and the guards
 read measured rooms, so neither can take a zone below the floor.
+
+An ordinary absence keeps the comfort schedule. Three things lower the low: a trip (the away band
+all day), an empty house during On-peak, and a mild On-peak with someone home (coast from the
+pre-peak charge).
 """
 from __future__ import annotations
 
 import copy
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from typing import Mapping, Optional
 
 from . import cost, equipment, erv, forecast, notify, presence
@@ -17,7 +21,7 @@ from .erv import ErvIntent
 from .forecast import Forecast
 from .site import Site
 from .types import (CIRCUITS, FLOOR_F, RADIANT, SERVES, Band, Blind, Circuit, Mem, Outlook, Policy, Presence, Reading,
-                    Rule, Snapshot, Step, Switch, Want)
+                    Rule, Snapshot, Step, Switch, TouBand, Want)
 
 Wants = Mapping[Circuit, Want]
 
@@ -31,9 +35,16 @@ class Context:
     low_f: Optional[float]     # coldest of now and the outlook hours within anticipation.low_window_h
     extra_h: float             # added to every recovery lead
     erv: ErvIntent
+    now: datetime
+    tou: Optional[TouBand]
+    trip: Optional[str]          # since when a trip holds the away band
+    back: Optional[str]          # why a return is under way
+    peak_low_f: Optional[float]  # coldest of now and the outlook through the end of today's On-peak
+    coast: bool                  # peak_low_f is over the policy's coast_above_f
 
 
-def context(snap: Snapshot, mem: Mem, site: Site, fc: Optional[Forecast], events: list) -> Context:
+def context(snap: Snapshot, mem: Mem, site: Site, fc: Optional[Forecast], events: list,
+            policy: Policy = Policy()) -> Context:
     now, a = snap.now, site.anticipation
     if snap.outdoor_f is not None:
         mem.outdoor[forecast.hour_key(now)] = snap.outdoor_f
@@ -58,14 +69,33 @@ def context(snap: Snapshot, mem: Mem, site: Site, fc: Optional[Forecast], events
     temps = [h.temp_f for h in out.hours if h.temp_f is not None and h.t <= now + timedelta(hours=a.low_window_h)]
     temps += [snap.outdoor_f] if snap.outdoor_f is not None else []   # a warm-biased forecast can't hide the cold now
     low = min(temps) if temps else None
-    extra = 0.0 if low is None else min(a.lead_max_h, max(0.0, (a.cold_ref_f - low) * a.lead_per_f))
-    return Context(p, evidence, out, low, round(extra, 2), air)
+    extra = round(0.0 if low is None else min(a.lead_max_h, max(0.0, (a.cold_ref_f - low) * a.lead_per_f)), 2)
+    peak_end = datetime.combine(now.date(), time(site.tariff.peak_end_h))
+    temps = [h.temp_f for h in out.hours if h.temp_f is not None and now - timedelta(hours=1) < h.t <= peak_end]
+    temps += [snap.outdoor_f] if snap.outdoor_f is not None else []
+    peak_low = min(temps) if temps else None
+    back, tess = presence.returning(snap.presence, now, mem.trip.get("tess"), site.occupancy)
+    since, mem_t, why = presence.trip(p, back, now, mem.trip, on_peak(now, now, snap.tou, site),
+                                      policy.trip_recover_h + extra, site.occupancy,
+                                      (site.limits.trip_decide, site.comfort.day_start), site.comfort.day_end)
+    mem.trip = {**mem_t, "tess": tess}
+    if why:
+        events.append({"t": now.isoformat(timespec="seconds"), "kind": "presence", "away": p.away,
+                       "rule": presence.TRIP if since else presence.TRIP_END, "why": why})
+    return Context(p, evidence, out, low, extra, air, now, snap.tou, since, back, peak_low,
+                   peak_low is not None and peak_low > policy.coast_above_f)
+
+
+def on_peak(t: datetime, now: datetime, tou: Optional[TouBand], site: Site) -> bool:
+    """The sensor says now; the schedule (with today's holiday) says later."""
+    if t == now and tou is not None:
+        return tou == "On-peak"
+    return cost.band_ahead(t, now, tou, site.tariff) == "On-peak"
 
 
 def before_peak(p: Presence, snap: Snapshot, site: Site) -> Presence:
-    """A return inside On-peak is a return at that peak's start: warm up at the cheaper rate and
-    coast through the peak, as on a day at home. A return set once the peak has begun gets comfort
-    at once."""
+    """A return inside On-peak is a return at that peak's start: a trip recovers at the cheaper
+    rate and the house coasts through the peak, as on a day at home."""
     ret = p.return_at
     if ret is None or cost.band_ahead(ret, snap.now, snap.tou, site.tariff) != "On-peak":
         return p
@@ -82,7 +112,7 @@ def step(snap: Snapshot, mem: Mem, site: Site, dry_run: bool, policy: Policy = P
          honor_kill: bool = False, fc: Optional[Forecast] = None) -> Step:
     mem = Mem.from_json(copy.deepcopy(mem.to_json()))
     blocked, events = equipment.blocked(snap, mem, site)
-    ctx = context(snap, mem, site, fc, events)
+    ctx = context(snap, mem, site, fc, events, policy)
     policy = leads(policy, ctx.extra_h)
     if honor_kill and not snap.enabled:
         want = {c: Want(False, Rule.KILL, "kill switch off: every thermostat to its hold") for c in CIRCUITS}
@@ -101,8 +131,7 @@ def step(snap: Snapshot, mem: Mem, site: Site, dry_run: bool, policy: Policy = P
                          "slots_on": latched[c][1] + 1 if w.on and latched[c][0] else int(w.on)}
                      for c, w in fresh.items()}
     policy_wants = {c: Want(l["on"], Rule(l["rule"]), l["why"]) for c, l in mem.latch.items()}
-    hi = max(band_at(snap.now, site, ctx.presence).hi,
-             band_at(snap.now + timedelta(hours=policy.recover_h), site, ctx.presence).hi)
+    hi = max(band_at(snap.now, site, ctx).hi, band_at(snap.now + timedelta(hours=policy.recover_h), site, ctx).hi)
     want = guards(policy_wants, snap, mem, blocked, site, hi)
     events += overrides(want, snap, mem, site, dry_run)
     switches = reconcile(want, snap, mem, site, dry_run)
@@ -112,12 +141,26 @@ def step(snap: Snapshot, mem: Mem, site: Site, dry_run: bool, policy: Policy = P
                 tuple(events), notices)
 
 
-def band_at(t: datetime, site: Site, who: Optional[Presence] = None) -> Band:
-    """The comfort schedule, or the away band until an explicit return time."""
-    if who is not None and who.away and (who.return_at is None or t < who.return_at):
-        return site.occupancy.away
-    c = site.comfort
-    return Band(c.day_lo if c.day_start <= t.time() < c.day_end else c.night_lo, c.day_hi)
+def regime(t: datetime, site: Site, ctx: Optional[Context] = None) -> tuple[Band, Optional[Rule], str]:
+    """The band at t, and the rule and reason when something other than the comfort schedule set
+    it. This tick's presence, trip and coast decisions are assumed to hold at t."""
+    c, away = site.comfort, site.occupancy.away
+    comfort = Band(c.day_lo if c.day_start <= t.time() < c.day_end else c.night_lo, c.day_hi)
+    if ctx is None:
+        return comfort, None, "comfort schedule"
+    if ctx.trip:
+        return away, Rule.TRIP, f"trip since {datetime.fromisoformat(ctx.trip):%a %H:%M}: away band"
+    if on_peak(t, ctx.now, ctx.tou, site):
+        if ctx.presence.away:
+            return Band(min(away.lo, comfort.lo), comfort.hi), Rule.AWAY_PEAK, "empty house On-peak: floor only"
+        if ctx.coast:
+            return (Band(min(c.coast_lo, comfort.lo), comfort.hi), Rule.PEAK_COAST,
+                    f"On-peak low {ctx.peak_low_f:.0f} F: coast from the pre-peak charge")
+    return comfort, None, "comfort schedule"
+
+
+def band_at(t: datetime, site: Site, ctx: Optional[Context] = None) -> Band:
+    return regime(t, site, ctx)[0]
 
 
 def slot_key(t: datetime, site: Site) -> str:
@@ -130,25 +173,31 @@ def wants(policy: Policy, snap: Snapshot, latch: Mapping[Circuit, tuple[bool, in
     """The control law for this slot. Zones without a Reading are skipped; the guards own them.
     The heat pump carries the zones it serves; their radiant only backs it up while it is unusable.
     The basement has no heat pump, so its radiant holds the basement setpoint."""
-    lim, now, who = site.limits, snap.now, ctx.presence
+    lim, now = site.limits, snap.now
     usable = {c: c not in blocked for c in CIRCUITS}
     temps = {z: t.value for z, t in snap.temps.items() if isinstance(t, Reading)}
-    band = band_at(now, site, who)
+    band, held, why = regime(now, site, ctx)
+    # On-peak holds look no further than now: nothing warms up at the peak rate for later.
+    peak_hold = held in (Rule.AWAY_PEAK, Rule.PEAK_COAST)
 
     def lo_ahead(h: float) -> float:
-        return max(band.lo, band_at(now + timedelta(hours=h), site, who).lo)
+        return band.lo if peak_hold else max(band.lo, band_at(now + timedelta(hours=h), site, ctx).lo)
 
     peak_start = datetime.combine(now.date(), site.comfort.peak_start)
     # Mid-peak only happens on non-holiday weekdays before On-peak, so the sensor alone says "soon".
-    soon_peak = snap.tou == "Mid-peak" and now >= peak_start - timedelta(hours=policy.preheat_h)
+    soon_peak = snap.tou == "Mid-peak" and now >= peak_start - timedelta(hours=policy.preheat_h) and not ctx.trip
     hp_down = blocked.get("HP")
-    hp_target = (band_at(peak_start, site, who).hi - lim.margin_f if soon_peak
+    hp_target = (band_at(peak_start, site, ctx).hi - lim.margin_f if soon_peak
                  else lo_ahead(policy.recover_h) + lim.margin_f)
 
-    out: dict[Circuit, Want] = {"HP": _hp(policy, temps, hp_target, soon_peak, hp_down, latch["HP"],
-                                          lim.min_run_slots)}
+    hp = _hp(policy, temps, hp_target, soon_peak, hp_down, latch["HP"], lim.min_run_slots, peak_hold)
+    if held and hp.rule is Rule.SATISFIED:
+        hp = Want(False, held, f"{why}; {hp.why}")
+    out: dict[Circuit, Want] = {"HP": hp}
 
-    backup = lo_ahead(policy.recover_h) + lim.margin_f
+    # The coast spends a heat-pump pre-peak charge; radiant backing up a downed heat pump had none.
+    backup = (band_at(now, site, replace(ctx, coast=False)).lo if held is Rule.PEAK_COAST
+              else lo_ahead(policy.recover_h)) + lim.margin_f
     targets = {c: backup for c in RADIANT if hp_down and set(SERVES[c]) & set(SERVES["HP"])}
     targets["RAD_BASEMENT"] = site.comfort.basement_f + lim.margin_f
     on_rule = {"RAD_WEST": Rule.BACKUP, "RAD_FIRST": Rule.BACKUP, "RAD_BASEMENT": Rule.CALL}
@@ -187,7 +236,9 @@ def wants(policy: Policy, snap: Snapshot, latch: Mapping[Circuit, tuple[bool, in
 
 
 def _hp(policy: Policy, temps: Mapping[str, float], target: float, soon_peak: bool, blocked: str | None,
-        latch: tuple[bool, int], min_run: int) -> Want:
+        latch: tuple[bool, int], min_run: int, peak_hold: bool = False) -> Want:
+    """Under an On-peak hold a run carried over from the pre-peak charge stops at the swing top
+    instead of finishing its minimum run."""
     if blocked:
         return Want(False, Rule.UNUSABLE, f"{blocked}: radiant backs it up")
     zs = {z: temps[z] for z in SERVES["HP"] if z in temps}
@@ -197,7 +248,7 @@ def _hp(policy: Policy, temps: Mapping[str, float], target: float, soon_peak: bo
     if zs[z] < target:
         return Want(True, Rule.PREHEAT if soon_peak else Rule.CALL, f"{z} {zs[z]:.1f} under {target:.1f}")
     was_on, n = latch
-    if was_on and n < min_run:
+    if was_on and n < min_run and not (peak_hold and zs[z] >= target + policy.hp_swing_f):
         return Want(True, Rule.MIN_RUN, f"run {n} of {min_run} slots")
     if was_on and zs[z] < target + policy.hp_swing_f:
         return Want(True, Rule.SWING, f"{z} {zs[z]:.1f} toward {target + policy.hp_swing_f:.1f}")
@@ -328,7 +379,7 @@ def _event(now: datetime, kind: str, circuit: str, what: str) -> dict:
 
 def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, policy: Policy, mode: str,
            blocked: Mapping[Circuit, str], ctx: Context) -> tuple[str, dict]:
-    band, who, occ = band_at(snap.now, site, ctx.presence), ctx.presence, site.occupancy
+    (band, held, why), who, occ = regime(snap.now, site, ctx), ctx.presence, site.occupancy
     zones = {z: ({"temp": round(t.value, 1), "coldest": round(t.coldest, 1), "tier": t.tier.value}
                  if isinstance(t, Reading) else {"blind": t.reason}) for z, t in snap.temps.items()}
     circuits = {c: {"on": w.on, "setpoint": site.thermostats[c].setpoint(w.on), "rule": w.rule.value, "why": w.why}
@@ -337,7 +388,7 @@ def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, pol
                 for c, w in want.items()}
     p, econ, b = snap.prices, site.economics, snap.boiler
     return (f"{mode} (dry)" if dry_run else mode), {
-        "band": {"lo": band.lo, "hi": band.hi}, "tou": snap.tou, "zones": zones, "circuits": circuits,
+        "band": {"lo": band.lo, "hi": band.hi, "rule": held.value if held else "comfort", "why": why}, "tou": snap.tou, "zones": zones, "circuits": circuits,
         "unusable": dict(blocked),
         "cost": {"usd_per_mmbtu": cost.table(p, econ), "cop": econ.cop, "boiler_eff": econ.boiler_eff,
                  "propane_gal": p.propane_gal,
@@ -353,7 +404,9 @@ def status(snap: Snapshot, want: Wants, mem: Mem, site: Site, dry_run: bool, pol
         "presence": {"state": "away" if who.away else "home", "rule": who.rule, "why": who.why,
                      "return_at": who.return_at.isoformat(timespec="minutes") if who.return_at else None,
                      "away_band": {"lo": occ.away.lo, "hi": occ.away.hi, "default": occ.away_default},
+                     "trip": {"on": ctx.trip is not None, "since": ctx.trip, "decided": mem.trip.get("decided"),
+                              "returning": ctx.back},
                      **ctx.evidence},
         "outlook": {"source": ctx.outlook.source, "why": ctx.outlook.why, "low_f": ctx.low_f,
-                    "lead_extra_h": ctx.extra_h,
+                    "lead_extra_h": ctx.extra_h, "peak_low_f": ctx.peak_low_f, "coast": ctx.coast,
                     "hours": cost.hourly(p, econ, ctx.outlook, snap.now, snap.tou, site.tariff)}}

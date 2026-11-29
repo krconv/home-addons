@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from src.hvac_controller import control, sense
 from src.hvac_controller.site import SITE
 from src.hvac_controller.types import Blind, BoilerObs, Mem, Reading, Tier
+from tests.hvac_controller.fixtures.build_ha_states import KEEP_ATTRS
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "ha_states.json")
 NOW = datetime(2026, 11, 27, 22, 0)
@@ -26,7 +27,7 @@ def test_fixture_covers_every_entity_the_controller_reads():
     with open(FIXTURE) as f:
         dump = json.load(f)
     assert {s["entity_id"] for s in dump["states"]} | set(dump["absent"]) == SITE.read_list()
-    assert all(set(s["attributes"]) <= {"temperature", "current_temperature", "hvac_action"} for s in dump["states"])
+    assert all(set(s["attributes"]) <= set(KEEP_ATTRS) for s in dump["states"])
 
 
 def test_sense_reads_the_recorded_states_into_expected_tiers():
@@ -65,6 +66,8 @@ def test_presence_evidence_reads_from_the_recording():
     assert s.presence.persons == {"person.kodey_converse": "home", "person.maddy_converse": "home"}
     assert (s.presence.co2_ppm, s.presence.co2_room, s.presence.erv_mode) == (875.0, "Nook", "Medium")
     assert s.presence.return_at is None   # input_datetime.hvac_return_time doesn't exist yet
+    assert (s.presence.tess_eta, s.presence.tess_km, s.presence.nearest_km, s.presence.nearest_dir) == (None,) * 4
     out = control.step(s, Mem(), SITE, dry_run=True)
     assert out.status[1]["presence"]["rule"] == "presence.person_home"
+    assert out.status[1]["presence"]["trip"] == {"on": False, "since": None, "decided": None, "returning": None}
     assert out.status[1]["outlook"]["source"] == "no_forecast" and len(out.status[1]["outlook"]["hours"]) == 24

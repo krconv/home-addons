@@ -3,7 +3,7 @@ import random
 from dataclasses import replace
 from datetime import datetime, timedelta
 
-from src.hvac_controller import control, cost, presence
+from src.hvac_controller import control, cost
 from src.hvac_controller.forecast import Forecast, Hour, hour_key
 from src.hvac_controller.site import SITE
 from src.hvac_controller.types import (CIRCUITS, FLOOR_F, SERVES, ZONES, Blind, Mem, Policy, PresenceObs, Prices,
@@ -12,7 +12,6 @@ from tests.hvac_controller.test_core import PRICES, reading, snap
 
 K, M = SITE.persons
 HOME = PresenceObs({K: "home", M: "home"})
-AWAY = PresenceObs({K: "not_home", M: "not_home"})
 
 
 def fc(fetched: datetime, temp=40.0, sun=lambda t: 0.0) -> Forecast:
@@ -52,25 +51,6 @@ def test_no_forecast_repeats_yesterday_and_still_leads_on_a_cold_one():
     assert not [e for e in run(s, out.mem, fc=stale).events if e["kind"] == "forecast"]
 
 
-def _away_mem(t):
-    return Mem(presence={"away_since": (t - timedelta(hours=2)).isoformat(timespec="seconds"), "rule": presence.AWAY})
-
-
-def test_away_sets_back_to_the_away_band_and_prewarms_only_for_a_return_time():
-    t = datetime(2026, 12, 1, 13, 0)
-    s = replace(snap(now=t, temps={z: reading(66.5) for z in ZONES}), presence=AWAY)
-    home = run(replace(s, presence=HOME))
-    assert home.wants["HP"].on and home.status[1]["band"] == {"lo": 68.0, "hi": 70.0}
-    away = run(s, _away_mem(t))
-    assert not away.wants["HP"].on and away.status[1]["band"] == {"lo": 65.0, "hi": 67.0}
-    p = away.status[1]["presence"]
-    assert p["state"] == "away" and p["rule"] == presence.AWAY and p["away_band"]["default"]
-    assert p["persons"] == {K: "not_home", M: "not_home"}
-    later = replace(s, presence=replace(AWAY, return_at=t + timedelta(hours=3)))
-    assert not run(later, _away_mem(t)).wants["HP"].on
-    soon = replace(s, presence=replace(AWAY, return_at=t + timedelta(hours=1, minutes=20)))
-    warm = run(soon, _away_mem(t))
-    assert warm.wants["HP"].on and "68.3" in warm.wants["HP"].why and warm.status[1]["band"]["lo"] == 65.0
 
 
 def test_hourly_cost_projects_bands_and_holidays():
@@ -116,28 +96,8 @@ def test_forecast_and_presence_never_take_a_band_under_the_floor_or_quiet_the_fl
     assert len(seen) == 4, seen
 
 
-def test_a_return_inside_on_peak_brings_comfort_at_the_peak_start():
-    t = datetime(2026, 12, 1, 13, 40)    # Tuesday; On-peak 15-20
-    s = replace(snap(now=t, temps={z: reading(67.5) for z in ZONES}),
-                presence=replace(AWAY, return_at=t.replace(hour=17, minute=0)))
-    out = run(s, _away_mem(t))
-    p = out.status[1]["presence"]
-    assert p["return_at"] == "2026-12-01T15:00" and "before On-peak" in p["why"]
-    assert out.wants["HP"].on and "68.3" in out.wants["HP"].why    # recovery aims at 15:00, not 17:00
-    late = replace(s, now=t.replace(hour=15, minute=30))
-    assert run(late, _away_mem(t)).status[1]["band"]["lo"] == 68.0
-    evening = replace(s, presence=replace(AWAY, return_at=t.replace(hour=21, minute=0)))
-    assert run(evening, _away_mem(t)).status[1]["presence"]["return_at"] == "2026-12-01T21:00"
 
 
-def test_the_away_band_hi_stop_does_not_block_a_prewarm():
-    t = datetime(2026, 12, 1, 10, 0)
-    # WEST at 68.2 is over the away band's hi stop (67 + 1), EAST is under the comfort target.
-    temps = {"EAST": reading(67.5), "WEST": reading(68.2), "FIRST": reading(68.5), "BASEMENT": reading(68.5)}
-    s = replace(snap(now=t, temps=temps), presence=replace(AWAY, return_at=t + timedelta(hours=1)))
-    assert run(s, _away_mem(t)).wants["HP"].rule is Rule.CALL
-    no_return = replace(s, presence=AWAY)
-    assert run(no_return, _away_mem(t)).wants["HP"].rule is not Rule.CALL
 
 
 def test_the_thermometer_overrides_a_warm_forecast_for_the_low():

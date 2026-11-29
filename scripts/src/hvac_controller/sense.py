@@ -4,6 +4,7 @@ The validation boundary: after `read`, nothing parses a state string or checks "
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, time, timedelta
 from statistics import mean
 from typing import Mapping, Optional
@@ -15,6 +16,7 @@ from .types import (CIRCUITS, ZONES, Blind, BoilerObs, ErvObs, HeatPumpObs, Pres
 RawStates = Mapping[str, dict]   # entity_id -> REST state object
 MISSING = ("unavailable", "unknown", "", None)
 TOU = ("Off-peak", "Mid-peak", "On-peak")
+FEET_PER_KM = 3280.84   # the Proximity integration reports feet
 
 
 def read(states: RawStates, now: datetime, site: Site) -> Snapshot:
@@ -59,9 +61,26 @@ def presence(states: RawStates, now: datetime, site: Site) -> PresenceObs:
     room = _state(states.get(site.airthings_location))
     erv = _state(states.get(site.erv_mode))
     co2 = _fresh_float(states.get(site.co2), now, site, site.limits.co2_fresh_min)
+    feet = _float(_state(states.get(site.nearest_distance)))
+    way = _state(states.get(site.nearest_direction))
     return PresenceObs(persons, co2 if co2 is not None and co2 > 0 else None,
                        None if room in MISSING else room, None if erv in MISSING else erv,
-                       return_at(_state(states.get(site.return_time)), now))
+                       return_at(_state(states.get(site.return_time)), now),
+                       tess_eta=_time(_state(states.get(site.tess_eta)), site),
+                       tess_km=km_from_home(states.get(site.tess_tracker), site),
+                       nearest_km=feet / FEET_PER_KM if feet is not None and feet >= 0 else None,
+                       nearest_dir=None if way in MISSING else way)
+
+
+def km_from_home(st: Optional[dict], site: Site) -> Optional[float]:
+    """Great-circle distance from the tracker's GPS fix to zone.home; None without a fix."""
+    at = (st or {}).get("attributes") or {}
+    lat, lon = _float(at.get("latitude")), _float(at.get("longitude"))
+    if _state(st) in MISSING or lat is None or lon is None:
+        return None
+    (hlat, hlon), r = site.location, math.radians
+    a = math.sin(r(lat - hlat) / 2) ** 2 + math.cos(r(lat)) * math.cos(r(hlat)) * math.sin(r(lon - hlon) / 2) ** 2
+    return 2 * 6371.0 * math.asin(math.sqrt(a))
 
 
 def return_at(v, now: datetime) -> Optional[datetime]:
