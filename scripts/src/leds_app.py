@@ -9,7 +9,8 @@ Two layers decide what each bar shows:
   priority, e.g. the lights app showing an unhealthy room in red. On each switch the
   highest-priority request wins; with none, the house setting shows. Releasing a request puts
   those switches back. Send a request to `scripts/leds/request/<id>` (empty payload releases
-  it) or call `LedsApp.request()` / `LedsApp.release()` in-process.
+  it) or call `LedsApp.request()` / `LedsApp.release()` in-process. A request can take one LED
+  instead of the bar; it shows over the bar unless the bar's request outranks it.
 
 A look is drawn with two of the switch's own features:
 
@@ -85,6 +86,8 @@ PATTERNS = {
     "christmas_chase": ("alternate", "chase", RED, GREEN),
 }
 EFFECTS = ["solid"] + ANIMATIONS + list(PATTERNS)
+# The animations that also exist as single-LED effects (Zigbee2MQTT individual_led_effect).
+LED_ANIMATIONS = ["pulse", "chase", "aurora", "fast_blink", "slow_blink"]
 
 _instance: "LedsApp | None" = None
 
@@ -112,8 +115,39 @@ class Look:
 
 OFF = Look()
 
-# A notification on a switch: (effect, color, level), or None for no notification.
-Notification = tuple[str, int, int] | None
+
+@dataclass(frozen=True)
+class SwitchLook:
+    """What one switch should show: the bar, with single LEDs (n, look) drawn over it."""
+
+    bar: Look = OFF
+    leds: tuple[tuple[int, Look], ...] = ()
+
+
+# An animation: (effect, color, level).
+Effect = tuple[str, int, int]
+# The bar's notification on a switch, or None for no notification.
+Notification = Effect | None
+
+
+@dataclass(frozen=True)
+class Notifications:
+    """The notifications on one switch: the bar's and single LEDs' (n, effect), sorted by n."""
+
+    bar: Notification = None
+    leds: tuple[tuple[int, Effect], ...] = ()
+
+    def to_json(self) -> dict:
+        return {"bar": self.bar, "leds": {str(n): e for n, e in self.leds}}
+
+    @classmethod
+    def from_json(cls, value) -> "Notifications":
+        # Older versions saved just the bar's notification: a list or null.
+        if value is None or isinstance(value, list):
+            return cls(tuple(value) if value else None)
+        bar = value.get("bar")
+        leds = sorted((int(n), tuple(e)) for n, e in (value.get("leds") or {}).items())
+        return cls(tuple(bar) if bar else None, tuple(leds))
 
 
 def look_for(effect: str, color: int, level: int, color_b: int | None = None) -> Look:
@@ -175,21 +209,51 @@ def notification(look: Look, index: int) -> Notification:
     return (look.effect, color, look.level)
 
 
+def switch_indicator(look: SwitchLook, index: int) -> dict[str, int]:
+    """`indicator()` for the bar, with each single LED's color and level shown whether the
+    load is on or off."""
+    params = indicator(look.bar, index)
+    for n, led in look.leds:
+        params[f"defaultLed{n}ColorWhenOn"] = params[f"defaultLed{n}ColorWhenOff"] = led.color
+        params[f"defaultLed{n}IntensityWhenOn"] = led.level
+        params[f"defaultLed{n}IntensityWhenOff"] = led.level
+    return params
+
+
+def switch_notifications(look: SwitchLook, index: int) -> Notifications:
+    return Notifications(
+        notification(look.bar, index),
+        tuple((n, (led.effect, led.color, led.level)) for n, led in look.leds
+              if led.effect != "solid"),
+    )
+
+
 def notification_payloads(want: Notification, had: Notification | str) -> list[dict]:
-    """Commands that take a switch from notification `had` to `want`. `had` is "unknown" when
-    the app doesn't know what's on the switch (first run): then everything is cleared."""
+    """Commands that take a bar from notification `had` to `want`. `had` is "unknown" when the
+    app doesn't know what's on the switch (first run): then everything, single LEDs too, is
+    cleared first."""
     if want == had:
         return []
-    if want is not None:
-        effect, color, level = want
-        return [{"led_effect": {"effect": effect, "color": color, "level": level,
-                                "duration": FOREVER}}]
-    payloads = [{"led_effect": _clear()}]
+    payloads = []
+    if want is None or had == "unknown":
+        payloads.append({"led_effect": _clear()})
     if had == "unknown":
-        # Single-LED notifications (an older version of this app used them) sit under the bar.
         payloads += [{"individual_led_effect": {"led": str(n), **_clear()}}
                      for n in range(1, LEDS_PER_BAR + 1)]
+    if want is not None:
+        effect, color, level = want
+        payloads.append({"led_effect": {"effect": effect, "color": color, "level": level,
+                                        "duration": FOREVER}})
     return payloads
+
+
+def led_payload(n: int, want: Effect | None) -> dict:
+    """The command that puts effect `want` (None: clears it) on LED `n`."""
+    if want is None:
+        return {"individual_led_effect": {"led": str(n), **_clear()}}
+    effect, color, level = want
+    return {"individual_led_effect": {"led": str(n), "effect": effect, "color": color,
+                                      "level": level, "duration": FOREVER}}
 
 
 def _clear() -> dict:
@@ -244,18 +308,29 @@ class Request:
     switches: frozenset[str] = frozenset()  # Zigbee2MQTT friendly names
     priority: int = 50
     expires_at: float | None = None  # time.monotonic()
+    led: int | None = None  # one LED, 1 (bottom) to 7 (top), instead of the whole bar
 
     @classmethod
     def parse(cls, request_id: str, data: dict, now: float) -> "Request":
         """From the MQTT/in-process form:
-        {"rooms": ["Kitchen"], "switches": ["Nook Switch"], "effect": "pulse",
+        {"rooms": ["Kitchen"], "switches": ["Nook Switch"], "led": 7, "effect": "pulse",
          "color": 0 or {"h": 0, "s": 100}, "color_b": 85, "level": 100,
          "priority": 50, "expires_s": 600}
-        effect may be "solid", an animation, a pattern or "off" (bars dark).
+        effect may be "solid", an animation, a pattern or "off" (bars dark); with `led`, only
+        "solid" or one of LED_ANIMATIONS.
         """
+        effect = str(data.get("effect", "solid"))
+        led = data.get("led")
+        if led is not None:
+            if isinstance(led, bool) or not isinstance(led, int) or not 1 <= led <= LEDS_PER_BAR:
+                raise ValueError(f"led must be 1-{LEDS_PER_BAR}, got {led!r}")
+            if effect != "solid" and effect not in LED_ANIMATIONS:
+                raise ValueError(f"effect {effect!r} can't be shown on one LED")
+            if "color_b" in data:
+                raise ValueError("color_b can't be shown on one LED")
         color_b = data.get("color_b")
         look = look_for(
-            str(data.get("effect", "solid")),
+            effect,
             parse_color(data.get("color", RED)),
             max(1, min(100, int(data.get("level", 100)))),
             None if color_b is None else parse_color(color_b),
@@ -268,6 +343,7 @@ class Request:
             switches=frozenset(str(s) for s in data.get("switches", [])),
             priority=int(data.get("priority", 50)),
             expires_at=None if expires_s is None else now + float(expires_s),
+            led=led,
         )
 
     def targets(self, device: zigbee.ZigBeeDevice) -> bool:
@@ -277,9 +353,13 @@ class Request:
 
     def summary(self) -> dict:
         return {
-            "rooms": sorted(self.rooms), "switches": sorted(self.switches),
+            "rooms": sorted(self.rooms), "switches": sorted(self.switches), "led": self.led,
             "priority": self.priority, "look": self.look.__dict__,
         }
+
+
+def _bar(had: Notifications | str) -> Notification | str:
+    return had if had == "unknown" else had.bar
 
 
 def room_of(device: zigbee.ZigBeeDevice) -> str:
@@ -326,9 +406,10 @@ class Plan:
     device: zigbee.ZigBeeDevice
     target: dict[str, int]
     needs: dict[str, int]  # indicator keys still to send
-    want: Notification
-    had: Notification | str
-    notify: bool  # its notification still to send
+    want: Notifications
+    had: Notifications | str
+    notify: bool  # its bar notification still to send
+    bar_cleared: bool = False  # a bar clear_effect goes to it in this reconcile
 
 
 @dataclass
@@ -346,8 +427,8 @@ class LedsApp:
     # reports nothing until it next talks, and without this every parameter would be rewritten.
     sent: dict[str, dict[str, int]] = field(default_factory=dict)
     indicator_file: str = INDICATOR_FILE
-    # The notification on each switch (by IEEE) as far as the app knows; saved to STATE_FILE.
-    notifications: dict[str, Notification] = field(default_factory=dict)
+    # The notifications on each switch (by IEEE) as far as the app knows; saved to STATE_FILE.
+    notifications: dict[str, Notifications] = field(default_factory=dict)
     state_file: str = STATE_FILE
 
     async def initialize(self) -> None:
@@ -405,10 +486,10 @@ class LedsApp:
         try:
             with open(self.state_file) as f:
                 saved = json.load(f)
-            self.notifications = {k: (tuple(v) if v else None) for k, v in saved.items()}
+            self.notifications = {k: Notifications.from_json(v) for k, v in saved.items()}
         except FileNotFoundError:
             self.logger.info("No saved notification state; clearing notifications once")
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, AttributeError) as e:
             self.logger.warning(f"Unreadable {self.state_file} ({e}); clearing notifications once")
 
     def _load_sent(self) -> None:
@@ -436,7 +517,7 @@ class LedsApp:
         try:
             os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
             with open(self.state_file + ".tmp", "w") as f:
-                json.dump(self.notifications, f)
+                json.dump({k: v.to_json() for k, v in self.notifications.items()}, f)
             os.replace(self.state_file + ".tmp", self.state_file)
         except OSError as e:
             self.logger.warning(f"Couldn't save {self.state_file}: {e}")
@@ -463,14 +544,20 @@ class LedsApp:
         ]
         return sorted(devices, key=lambda d: d.friendly_name)
 
-    def _desired(self, device: zigbee.ZigBeeDevice, now: float) -> Look:
+    def _desired(self, device: zigbee.ZigBeeDevice, now: float) -> SwitchLook:
+        """The highest-priority whole-bar request (else the house setting), with each LED's
+        highest-priority single-LED request over it unless the bar's request outranks it."""
         live = [
             r for r in self.requests.values()
             if (r.expires_at is None or r.expires_at > now) and r.targets(device)
         ]
-        if live:
-            return max(live, key=lambda r: r.priority).look
-        return self.setting.look()
+        bars = [r for r in live if r.led is None]
+        top = max(bars, key=lambda r: r.priority) if bars else None
+        leds: dict[int, Look] = {}
+        for r in sorted((r for r in live if r.led is not None), key=lambda r: -r.priority):
+            if top is None or r.priority >= top.priority:
+                leds.setdefault(r.led, r.look)
+        return SwitchLook(top.look if top else self.setting.look(), tuple(sorted(leds.items())))
 
     def _drop_expired(self, now: float) -> None:
         for rid in [rid for rid, r in self.requests.items() if r.expires_at and r.expires_at <= now]:
@@ -519,7 +606,7 @@ class LedsApp:
         for i, device in enumerate(switches):
             ieee = device.ieee_address
             look = self._desired(device, now)
-            target = indicator(look, i)
+            target = switch_indicator(look, i)
             # Remember what the switch reported too, so after a restart its values are known
             # before it talks again.
             reported = device.state.properties
@@ -528,9 +615,9 @@ class LedsApp:
                 if isinstance(reported.get(k), int):
                     known[k] = reported[k]
             current = self._current(device)
-            want, had = notification(look, i), self.notifications.get(ieee, "unknown")
+            want, had = switch_notifications(look, i), self.notifications.get(ieee, "unknown")
             plans[ieee] = Plan(device, target, {k: v for k, v in target.items() if current.get(k) != v},
-                               want, had, want != had)
+                               want, had, want.bar != _bar(had))
 
         groups = {key: [plans[ieee] for ieee in sorted(members)]
                   for key, members in self._usable_groups(switches).items()}
@@ -564,34 +651,71 @@ class LedsApp:
                     f"{p.device.base_topic}/{p.device.friendly_name}/set", chunk, False,
                     self._wrote([p], chunk), frozenset([p.device.ieee_address])))
 
+        # Groups carry only bar notifications; single LEDs are per switch anyway.
         for (base, name), members in groups.items():
-            want = members[0].want
+            want = members[0].want.bar
             pending = [m for m in members if m.notify]
-            if len(pending) < GROUP_MIN or any(m.want != want for m in members):
+            if len(pending) < GROUP_MIN or any(m.want.bar != want for m in members):
                 continue
-            had = "unknown" if any(m.had == "unknown" for m in pending) else pending[0].had
+            had = "unknown" if any(m.had == "unknown" for m in pending) else _bar(pending[0].had)
             effects[base] += self._notify(f"{base}/{name}/set", True, members, want, had)
         for p in plans.values():
+            topic = f"{p.device.base_topic}/{p.device.friendly_name}/set"
             if p.notify:
-                effects[p.device.base_topic] += self._notify(
-                    f"{p.device.base_topic}/{p.device.friendly_name}/set", False, [p], p.want, p.had)
+                effects[p.device.base_topic] += self._notify(topic, False, [p], p.want.bar, _bar(p.had))
+            effects[p.device.base_topic] += self._notify_leds(topic, p)
 
         return {base: writes[base] + reads[base] + effects[base] for base in writes}
 
     def _notify(self, topic: str, group: bool, members: list[Plan], want: Notification,
                 had: Notification | str) -> list[Message]:
-        """Messages that put notification `want` on `members` (which had `had`)."""
+        """Messages that put bar notification `want` on `members` (which had `had`)."""
         touched = frozenset(m.device.ieee_address for m in members if m.notify)
+        payloads = notification_payloads(want, had)
+        cleared = any(p.get("led_effect", {}).get("effect") == "clear_effect" for p in payloads)
         for m in members:
             m.notify = False
+            m.bar_cleared |= cleared
 
         def applied() -> None:
             for m in members:
-                self.notifications[m.device.ieee_address] = want
+                ieee = m.device.ieee_address
+                leds = () if had == "unknown" else self.notifications.get(ieee, Notifications()).leds
+                if cleared:
+                    # A bar clear may clear single LEDs too: forget the ones still wanted, so
+                    # they're sent again even if this reconcile is cut short.
+                    wanted = dict(m.want.leds)
+                    leds = tuple((n, e) for n, e in leds if n not in wanted)
+                self.notifications[ieee] = Notifications(want, leds)
 
-        messages = [Message(topic, payload, group) for payload in notification_payloads(want, had)]
+        messages = [Message(topic, payload, group) for payload in payloads]
         if messages:
             messages[-1].applied, messages[-1].touched = applied, touched
+        return messages
+
+    def _notify_leds(self, topic: str, p: Plan) -> list[Message]:
+        """Messages that put `p`'s single-LED notifications on its switch, after its bar's."""
+        want = dict(p.want.leds)
+        had = {} if p.had == "unknown" else dict(p.had.leds)
+        if p.bar_cleared:
+            had = {n: e for n, e in had.items() if n not in want}
+        ieee = p.device.ieee_address
+        messages = []
+        for n in range(1, LEDS_PER_BAR + 1):
+            if want.get(n) == had.get(n):
+                continue
+
+            def applied(n: int = n) -> None:
+                state = self.notifications.get(ieee, Notifications())
+                leds = dict(state.leds)
+                if n in want:
+                    leds[n] = want[n]
+                else:
+                    leds.pop(n, None)
+                self.notifications[ieee] = replace(state, leds=tuple(sorted(leds.items())))
+
+            messages.append(Message(topic, led_payload(n, want.get(n)), False, applied,
+                                    frozenset([ieee])))
         return messages
 
     def _wrote(self, members: list[Plan], params: dict[str, int]) -> Callable[[], None]:
@@ -784,7 +908,7 @@ class LedsApp:
         self._loop.call_soon_threadsafe(self._on_rejoin, ieee)
 
     def _on_rejoin(self, ieee: str) -> None:
-        if self.notifications.get(ieee) is None:
+        if self.notifications.get(ieee, Notifications()) == Notifications():
             return
-        self.notifications[ieee] = None
+        self.notifications[ieee] = Notifications()
         self._loop.call_later(REJOIN_SETTLE_S, self._schedule_reconcile, 0)

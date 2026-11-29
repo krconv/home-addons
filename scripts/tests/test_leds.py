@@ -5,7 +5,7 @@ import logging
 import pytest
 
 from src import leds_app, zigbee
-from src.leds_app import (EFFECTS, OFF, LedsApp, Look, Request, Setting, chunks,
+from src.leds_app import (EFFECTS, OFF, LedsApp, Look, Notifications, Request, Setting, chunks,
                           desired_groups, indicator, inovelli_color, look_for, notification,
                           notification_payloads, room_of)
 
@@ -124,7 +124,7 @@ def make_app(tmp_path):
         a._reconcile_task = None
         a._groups_task = None
         if known:
-            a.notifications = {d.ieee_address: None for d in devices}
+            a.notifications = {d.ieee_address: Notifications() for d in devices}
         return a
     return make
 
@@ -268,7 +268,7 @@ def test_first_run_clears_notifications_once(make_app):
     run(a, lambda: a._schedule_reconcile(0))
     assert a._mqtt.sets() == []
     saved = json.load(open(a.state_file))
-    assert saved == {"0x1": None, "0x2": None, "0x3": None}
+    assert saved == {ieee: {"bar": None, "leds": {}} for ieee in ("0x1", "0x2", "0x3")}
 
 
 def test_without_groups_each_switch_gets_one_message_of_changed_parameters(make_app):
@@ -321,7 +321,7 @@ def test_higher_priority_request_wins(make_app):
     a = make_app(house())
     run(a, lambda: a.request("low", {"color": 85, "priority": 10}),
         lambda: a.request("high", {"switches": ["Nook Switch"], "effect": "pulse", "priority": 90}))
-    assert a.notifications["0x3"][0] == "pulse"
+    assert a.notifications["0x3"].bar[0] == "pulse"
     assert a.written["0x1"]["ledColorWhenOn"] == 85
 
 
@@ -330,10 +330,10 @@ def test_expired_request_is_dropped(make_app, monkeypatch):
     monkeypatch.setattr(leds_app.time, "monotonic", lambda: clock[0])
     a = make_app(house())
     run(a, lambda: a.request("blip", {"rooms": ["nook"], "effect": "pulse", "expires_s": 5}))
-    assert a.notifications["0x3"][0] == "pulse"
+    assert a.notifications["0x3"].bar[0] == "pulse"
     clock[0] = 106.0
     run(a, lambda: a._schedule_reconcile(0))
-    assert "blip" not in a.requests and a.notifications["0x3"] is None
+    assert "blip" not in a.requests and a.notifications["0x3"].bar is None
 
 
 def test_mqtt_request_and_empty_payload_release(make_app):
@@ -344,11 +344,11 @@ def test_mqtt_request_and_empty_payload_release(make_app):
         a._on_request("scripts/leds/request/test", json.dumps({"rooms": ["Nook"], "effect": "chase"}))
         await asyncio.sleep(0)
         await settle(a)
-        assert a.notifications["0x3"][0] == "chase"
+        assert a.notifications["0x3"].bar[0] == "chase"
         a._on_request("scripts/leds/request/test", "")
         await asyncio.sleep(0)
         await settle(a)
-        assert a.notifications["0x3"] is None
+        assert a.notifications["0x3"].bar is None
         a._on_request("scripts/leds/request/bad", "{\"effect\": \"disco\"}")
         await asyncio.sleep(0)
         assert "bad" not in a.requests
@@ -379,7 +379,7 @@ def test_new_change_cancels_a_half_sent_rollout(make_app, monkeypatch):
         await settle(a)
 
     asyncio.run(go())
-    assert all(n == ("pulse", 0, 100) for n in a.notifications.values())
+    assert all(n.bar == ("pulse", 0, 100) for n in a.notifications.values())
     assert all(a._current(d)["defaultLed2ColorWhenOn"] == 255 for d in a._switches())
 
 
@@ -582,3 +582,130 @@ def test_bridge_groups_are_parsed_and_replaced():
     assert sorted(c._groups_by_id) == ["a-7", "b-1"]
     assert c._groups_by_id["a-7"].members == ["0x00124b0012345678"]
     assert seen == ["zigbee2mqtt-a", "zigbee2mqtt-a"]
+
+
+# Single LEDs.
+
+DINING = "Dining Room Switch A"
+BOB = {"switches": [DINING], "led": 7, "effect": "solid", "color": 42, "level": 100,
+       "priority": 60}
+
+
+def with_dining():
+    return house() + [device(DINING, ieee="0x4")]
+
+
+def led_keys(n, color, level):
+    return {f"defaultLed{n}ColorWhenOn": color, f"defaultLed{n}ColorWhenOff": color,
+            f"defaultLed{n}IntensityWhenOn": level, f"defaultLed{n}IntensityWhenOff": level}
+
+
+def test_led_request_parse():
+    r = Request.parse("bob", BOB, 0)
+    assert r.led == 7 and r.look == Look("bar", "solid", 42, 42, 100)
+    assert Request.parse("bob", BOB | {"effect": "pulse"}, 0).look.effect == "pulse"
+    assert Request.parse("x", {}, 0).led is None
+    for bad in ({"led": 0}, {"led": 8}, {"led": "7"}, {"led": True}, {"led": 7, "effect": "off"},
+                {"led": 7, "effect": "christmas_checker"}, {"led": 7, "effect": "siren"},
+                {"led": 7, "effect": "slow_siren"}, {"led": 7, "color_b": 85}):
+        with pytest.raises(ValueError):
+            Request.parse("x", bad, 0)
+
+
+def test_led_request_summary_includes_led():
+    assert Request.parse("bob", BOB, 0).summary()["led"] == 7
+    assert Request.parse("x", {}, 0).summary()["led"] is None
+
+
+def test_solid_led_writes_only_that_led_on_that_switch(make_app):
+    a = make_app(with_dining())
+    run(a, lambda: a.request("bob", BOB))
+    assert a._mqtt.sets() == [(DINING, led_keys(7, 42, 100))]
+    assert a.notifications["0x4"] == Notifications()
+
+
+def test_led_hides_under_a_higher_priority_bar_request_and_returns(make_app):
+    a = make_app(with_dining())
+    run(a, lambda: a.request("bob", BOB),
+        lambda: a.request("alarm", {"switches": [DINING], "color": 0, "priority": 90}))
+    dining = a._zigbee.device("0x4")
+    assert a._current(dining) == indicator(look_for("solid", 0, 100), 0)
+    run(a, lambda: a.request("alarm", {"switches": [DINING], "color": 0, "priority": 60}))
+    assert a._current(dining)["defaultLed7ColorWhenOn"] == 42  # ties go to the LED
+    a._mqtt.clear()
+    run(a, lambda: a.release("alarm"))
+    assert a._mqtt.sets() == [(DINING, {"ledColorWhenOn": 170, "ledColorWhenOff": 170,
+                                        "ledIntensityWhenOn": 0, "ledIntensityWhenOff": 0})]
+    assert a._current(dining) == DARK | led_keys(7, 42, 100)
+
+
+def test_releasing_a_led_restores_its_sync_values(make_app):
+    a = make_app(with_dining())
+    run(a, lambda: a.request("bob", BOB))
+    a._mqtt.clear()
+    run(a, lambda: a.release("bob"))
+    assert a._mqtt.sets() == [(DINING, led_keys(7, 255, 101))]
+    assert a._current(a._zigbee.device("0x4")) == DARK
+
+
+def test_animated_led_sends_indicator_then_led_effect_and_release_clears_it(make_app):
+    a = make_app(with_dining())
+    run(a, lambda: a.request("bob", BOB))
+    a._mqtt.clear()
+    run(a, lambda: a.request("bob", BOB | {"effect": "pulse", "color": 0}))
+    assert a._mqtt.sets() == [
+        (DINING, {"defaultLed7ColorWhenOn": 0, "defaultLed7ColorWhenOff": 0}),
+        (DINING, {"individual_led_effect": {"led": "7", "effect": "pulse", "color": 0,
+                                            "level": 100, "duration": 255}}),
+    ]
+    assert a.notifications["0x4"] == Notifications(None, ((7, ("pulse", 0, 100)),))
+    a._mqtt.clear()
+    run(a, lambda: a.release("bob"))
+    assert a._mqtt.sets() == [
+        (DINING, led_keys(7, 255, 101)),
+        (DINING, {"individual_led_effect": {"led": "7", "effect": "clear_effect", "color": 0,
+                                            "level": 0, "duration": 0}}),
+    ]
+    assert a.notifications["0x4"] == Notifications()
+
+
+def test_a_bar_clear_sends_the_led_effects_again(make_app):
+    a = make_app(network(3), groups="desired")
+    pulse = {"switches": ["S01"], "led": 2, "effect": "pulse", "color": 0}
+    run(a, lambda: a._set({"state": "ON", "effect": "chase"}), lambda: a.request("bob", pulse))
+    assert a.notifications["0x01"] == Notifications(("chase", 0, 100), ((2, ("pulse", 0, 100)),))
+    a._mqtt.clear()
+    run(a, lambda: a._set({"state": "OFF"}))
+    effects = [(n, p) for n, p in a._mqtt.messages("zigbee2mqtt-a") if "effect" in str(p)]
+    assert effects == [
+        ("leds_all/set", {"led_effect": {"effect": "clear_effect", "color": 0, "level": 0,
+                                         "duration": 0}}),
+        ("S01/set", {"individual_led_effect": {"led": "2", "effect": "pulse", "color": 0,
+                                               "level": 100, "duration": 255}}),
+    ]
+    assert a.notifications["0x01"] == Notifications(None, ((2, ("pulse", 0, 100)),))
+
+
+def test_old_notification_file_loads(make_app):
+    a = make_app(house(), known=False)
+    import os
+    os.makedirs(os.path.dirname(a.state_file), exist_ok=True)
+    json.dump({"0x1": ["pulse", 0, 100], "0x2": None}, open(a.state_file, "w"))
+    a._load_notifications()
+    assert a.notifications == {"0x1": Notifications(("pulse", 0, 100)), "0x2": Notifications()}
+
+
+def test_restart_with_a_led_request_sends_nothing(make_app):
+    a = make_app(with_dining())
+    bob = BOB | {"effect": "pulse", "color": 0}
+    run(a, lambda: a._set({"state": "ON", "effect": "aurora"}), lambda: a.request("bob", bob))
+    b = make_app([device(d.friendly_name, base=d.base_topic, ieee=d.ieee_address, props={})
+                  for d in with_dining()], known=False)
+    b.state_file, b.indicator_file = a.state_file, a.indicator_file
+    b._load_notifications()
+    b._load_sent()
+    b.setting = a.setting
+    b.requests["bob"] = Request.parse("bob", bob, 0)
+    run(b, lambda: b._schedule_reconcile(0))
+    assert b._mqtt.sets() == []
+    assert b.notifications == a.notifications
