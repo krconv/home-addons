@@ -119,7 +119,8 @@ def test_on_peak_stays_on_the_heat_pump_whatever_the_prices(peak):
     pricey = _on_peak(peak["pricey"])
     costs = pricey[0]["attrs"]["cost"]["usd_per_mmbtu"]["On-peak"]
     assert costs["RADIANT"] < costs["HP"]
-    assert any(x["attrs"]["circuits"]["HP"]["on"] for x in pricey)
+    assert any(x["attrs"]["circuits"]["HP"]["on"] or x["attrs"]["circuits"]["HP"]["rule"] == "policy.peak_coast"
+               for x in pricey)
     for x in pricey + _on_peak(peak["default"]):
         for c in ("RAD_WEST", "RAD_FIRST"):
             assert x["attrs"]["circuits"][c]["rule"] in ("policy.heat_pump_carries", "guard.floor"), x["attrs"]["circuits"][c]
@@ -131,7 +132,8 @@ def test_on_peak_stays_on_the_heat_pump_whatever_the_prices(peak):
 
 def test_missing_rates_keep_the_heat_pump_on_peak(peak):
     rows = _on_peak(peak["missing"])
-    assert any(x["attrs"]["circuits"]["HP"]["on"] for x in rows)
+    assert any(x["attrs"]["circuits"]["HP"]["on"] or x["attrs"]["circuits"]["HP"]["rule"] == "policy.peak_coast"
+               for x in rows)
     assert rows[-1]["attrs"]["cost"]["missing_rates"] == ["Mid-peak", "Off-peak", "On-peak"]
 
 
@@ -195,19 +197,24 @@ def away(tmp_path_factory):
                     str(tmp_path_factory.mktemp("away")))
 
 
-def test_away_day_sets_back_then_prewarms_for_the_return(away):
+def test_away_day_keeps_comfort_and_holds_only_the_floor_on_peak(away):
     sc, rows = away.scenario, away.rows
     state = {x["t"]: x["attrs"]["presence"] for x in rows}
     leave, back = sc.start + timedelta(hours=20), sc.start + timedelta(hours=29)
     went = next(t for t in state if t > leave and state[t]["state"] == "away")
     assert leave + timedelta(minutes=30) <= went <= leave + timedelta(minutes=40)   # GPS lag + 30 min
-    assert _at(away, leave + timedelta(hours=3))["attrs"]["band"] == {"lo": 65.0, "hi": 67.0}
-    assert state[leave + timedelta(hours=3)]["away_band"]["default"]
-    # The return falls On-peak, so comfort comes back at 15:00 and the house coasts the peak.
-    assert _at(away, TUE.replace(hour=15, minute=5))["attrs"]["band"]["lo"] == 68.0
-    assert "before On-peak" in state[TUE.replace(hour=15, minute=5)]["why"]
+    assert _at(away, leave + timedelta(hours=3))["attrs"]["band"]["lo"] == 68.0
+    pre = [x for x in rows if went <= x["t"] < TUE.replace(hour=15)]
+    assert any(x["attrs"]["circuits"]["HP"]["rule"] == "policy.preheat" for x in pre)
+    empty = [x for x in rows if TUE.replace(hour=15) <= x["t"] < back]
+    assert {x["attrs"]["band"]["rule"] for x in empty} == {"policy.away_peak"}
+    assert not any(x["attrs"]["circuits"]["HP"]["on"] for x in empty)
     assert min(living_mean(_at(away, back)["rooms"]).values()) >= COMFORT_F
-    assert comfort_missed(rows) == 0 and _floor_held(away, sc) == {}
+    assert not state[back + timedelta(hours=1)]["trip"]["on"]
+    # The only comfort missed is while coasting a mild peak at home, and its recovery.
+    assert not [x["t"] for x in rows[60:] if x["occupied"] and not 15 <= x["t"].hour < 21
+                and (5, 30) <= (x["t"].hour, x["t"].minute) < (21, 0) and min(living_mean(x["rooms"]).values()) < COMFORT_F]
+    assert _floor_held(away, sc) == {}
     assert [j["rule"] for j in away.journal if j["kind"] == "presence" and j["away"]] == ["presence.away"]
     co2 = [x["co2"] for x in rows if went <= x["t"] < back]
     assert co2[-1] < co2[0] and co2[-1] > CO2_OUT + 20   # the dog keeps it above outdoor

@@ -110,7 +110,7 @@ class PresenceObs:
 @dataclass(frozen=True)
 class Presence:
     """Who the band is for. Away only when every person is credibly away long enough and nothing
-    contradicts it; `return_at` is the only thing that brings comfort back early."""
+    contradicts it; `return_at` is when a trip's recovery aims to be done."""
     away: bool
     rule: str
     why: str
@@ -167,6 +167,8 @@ class Policy:
     preheat_h: float = 1.0           # heat-pump zones ride at band hi this long before On-peak
     recover_h: float = 1.5           # the heat pump (or radiant backing it up) starts toward a band step-up this early
     hp_swing_f: float = 1.0          # once on, the heat pump runs to target + swing
+    coast_above_f: float = 15.0      # with someone home, On-peak coasts from the pre-peak charge above this outdoor low
+    trip_recover_h: float = 3.0      # a trip's recovery starts this long (plus the cold-night extra) before the return
 
 
 class Rule(str, Enum):
@@ -176,6 +178,9 @@ class Rule(str, Enum):
     MIN_RUN = "policy.min_run"
     SWING = "policy.swing"
     SATISFIED = "policy.satisfied"
+    AWAY_PEAK = "policy.away_peak"
+    PEAK_COAST = "policy.peak_coast"
+    TRIP = "policy.trip"
     HP_CARRIES = "policy.heat_pump_carries"
     BACKUP = "policy.radiant_backup"
     ONE_AT_A_TIME = "policy.one_radiant_at_a_time"
@@ -204,8 +209,9 @@ class Switch:
 @dataclass
 class Mem:
     """The controller's only state, JSON-plain. A lost file starts fresh: policy fields re-derive
-    within a slot, a lockout is re-detected in its debounce, and an override is forgotten until our
-    next confirmed setpoint (a live-write ledger is required before live)."""
+    within a slot, a lockout is re-detected in its debounce, an override is forgotten until our
+    next confirmed setpoint (a live-write ledger is required before live), and a trip ends: the
+    comfort schedule comes back until the next morning decision."""
     latch: dict = field(default_factory=dict)      # circuit -> {"on", "rule", "why", "slot", "slots_on"}
     floor: list = field(default_factory=list)      # zones held by the floor guard
     backup: dict = field(default_factory=dict)     # heat-pump floor zones -> {"since", "on"}: radiant backing it up
@@ -223,6 +229,7 @@ class Mem:
     outlook: Optional[str] = None                  # last outlook source, to journal transitions
     erv: dict = field(default_factory=dict)        # {"co2_high", "frost", "key"}: ERV hysteresis and last journaled intent
     notify: dict = field(default_factory=dict)     # episode key -> {"since", "sent", "clear"}
+    trip: dict = field(default_factory=dict)       # {"since", "decided": date of the last morning decision, "tess": [km, falling]}
 
     def to_json(self) -> dict:
         return dict(self.__dict__)

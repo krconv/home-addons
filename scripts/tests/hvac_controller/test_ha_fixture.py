@@ -66,6 +66,8 @@ def test_presence_evidence_reads_from_the_recording():
     assert s.presence.persons == {"person.kodey_converse": "home", "person.maddy_converse": "home"}
     assert (s.presence.co2_ppm, s.presence.co2_room, s.presence.erv_mode) == (875.0, "Nook", "Medium")
     assert s.presence.return_at is None   # input_datetime.hvac_return_time doesn't exist yet
+    assert (s.presence.tess_eta, s.presence.tess_km, s.presence.nearest_km, s.presence.nearest_dir) == (None,) * 4
     out = control.step(s, Mem(), SITE, dry_run=True)
     assert out.status[1]["presence"]["rule"] == "presence.person_home"
+    assert out.status[1]["presence"]["trip"] == {"on": False, "since": None, "decided": None, "returning": None}
     assert out.status[1]["outlook"]["source"] == "no_forecast" and len(out.status[1]["outlook"]["hours"]) == 24
