@@ -1,5 +1,5 @@
 name: "Scripts"
-version: "2026.11.29d"
+version: "2026.11.29e"
 slug: "scripts"
 description: "General-purpose Python automation platform for Home Assistant integrations"
 arch:

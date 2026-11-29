@@ -67,13 +67,14 @@ def _lockout(snap: Snapshot, mem: Mem, site: Site) -> list[dict]:
 
 
 def ch_setpoint(snap: Snapshot, mem: Mem, site: Site, dry_run: bool) -> Optional[float]:
-    """The commissioned CH setpoint when a fresh readback with the boiler on shows something else
-    (the 99.5 F boot value). Live: at most once per reassert_min. Dry: once per episode, since
-    nothing it does will change the readback. Without a fresh readback, nothing."""
+    """The commissioned CH setpoint when a fresh readback with the boiler on shows it lower (the
+    99.5 F boot value). A higher one is a person's test run and is left alone. Live: at most once
+    per reassert_min. Dry: once per episode, since nothing it does will change the readback.
+    Without a fresh readback, nothing."""
     b, ch = site.boiler, snap.boiler.ch_f
     if snap.boiler.power is not True or ch is None:
         return None
-    if abs(ch - b.ch_f) <= b.tolerance_f:
+    if ch >= b.ch_f - b.tolerance_f:
         mem.ch_at = None
         return None
     if mem.ch_at is not None and (dry_run or _minutes(snap.now, mem.ch_at) < b.reassert_min):
