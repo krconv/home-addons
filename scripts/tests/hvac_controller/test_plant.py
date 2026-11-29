@@ -90,6 +90,12 @@ def test_ch_setpoint_is_reasserted_on_fresh_readback_every_10_min_live_once_dry(
     assert run(snap(boiler=BoilerObs(False, 99.5)), dry_run=dry).ch is None     # never while off
 
 
+def test_a_ch_setpoint_above_the_commissioned_one_is_a_test_run_and_left_alone():
+    """11-29: the boiler session's 130 F calibration run was reverted to 110.3 within a minute."""
+    assert run(snap(boiler=BoilerObs(True, 130.0))).ch is None
+    assert run(snap(boiler=BoilerObs(True, 109.5))).ch is None                 # inside tolerance
+
+
 # --- heat pump lockout ----------------------------------------------------------------------
 
 def _east(s, action="heating"):
