@@ -16,6 +16,7 @@ from .types import (CIRCUITS, ZONES, Blind, BoilerObs, ErvObs, HeatPumpObs, Pres
 RawStates = Mapping[str, dict]   # entity_id -> REST state object
 MISSING = ("unavailable", "unknown", "", None)
 TOU = ("Off-peak", "Mid-peak", "On-peak")
+MODES = {"Off": "off", "Dry run": "dry", "Live": "live"}
 FEET_PER_KM = 3280.84   # the Proximity integration reports feet
 
 
@@ -24,7 +25,7 @@ def read(states: RawStates, now: datetime, site: Site) -> Snapshot:
     tou = _state(states.get(site.tou_band))
     return Snapshot(
         now=now,
-        enabled=_state(states.get(site.enabled)) == "on",
+        mode=MODES.get(_state(states.get(site.mode)), "dry"),
         temps={z: fuse_zone(z, states, now, site, tstats) for z in ZONES},
         tstats=tstats,
         tou=tou if tou in TOU else None,
@@ -34,6 +35,8 @@ def read(states: RawStates, now: datetime, site: Site) -> Snapshot:
         outdoor_f=_float(_state(states.get(site.outdoor))),
         presence=presence(states, now, site),
         erv=erv(states, now, site),
+        settings={k: v for k, e in site.helpers.items()
+                  if (v := _float(_state(states.get(e)))) is not None and math.isfinite(v)},
     )
 
 
@@ -113,7 +116,8 @@ def fuse_zone(zone: Zone, states: RawStates, now: datetime, site: Site,
         if v is not None:
             rooms[room.name] = v
     if rooms:
-        return Reading(round(mean(rooms.values()), 2), min(rooms.values()), Tier.ROOM, tuple(rooms))
+        coldest = min(rooms, key=rooms.get)
+        return Reading(round(mean(rooms.values()), 2), rooms[coldest], Tier.ROOM, tuple(rooms), coldest)
     t = tstats[cfg.thermostat]
     spec = site.thermostats[cfg.thermostat]
     if t.reading is not None and lim.plausible_f[0] <= t.reading <= lim.plausible_f[1]:

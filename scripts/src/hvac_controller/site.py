@@ -2,7 +2,7 @@
 thermostat, the comfort schedule. The only module that names Home Assistant entities."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import time
 from typing import Mapping, Optional
 from zoneinfo import ZoneInfo
@@ -139,7 +139,7 @@ class Occupancy:
 class Site:
     thermostats: Mapping[Circuit, Thermostat]
     zones: Mapping[Zone, ZoneSensors]
-    enabled: str
+    mode: str                       # input_select: "Off", "Dry run", "Live"
     status: str
     tou_band: str
     airthings_temp: str
@@ -164,6 +164,9 @@ class Site:
     nearest_distance: str = ""     # feet
     nearest_direction: str = ""
     phones: Mapping[str, str] = field(default_factory=dict)   # person -> notify service, for live notices
+    helpers: Mapping[str, str] = field(default_factory=dict)  # setting -> input_number; see `tuned`
+    floor_f: float = FLOOR_F       # what the floor guard protects; `tuned` raises it from a helper
+    sensors: str = "sensor.hvac_controller_"   # prefix of the flat sensors for the dashboard
     # zone.home; a site constant so a forecast never needs Home Assistant to answer first.
     location: tuple[float, float] = (43.2012, -71.6099)
     # What the live baseline (the hvac app) writes: heat at these setpoints, and East off on-peak
@@ -193,11 +196,38 @@ class Site:
     def read_list(self) -> frozenset[str]:
         rooms = {r.eye_level for z in self.zones.values() for r in z.rooms if r.eye_level}
         return frozenset({t.entity for t in self.thermostats.values()} | rooms | {
-            self.enabled, self.tou_band, self.airthings_temp, self.airthings_location, self.outdoor,
+            self.mode, self.tou_band, self.airthings_temp, self.airthings_location, self.outdoor,
             self.hp_compressor, self.hp_power, self.boiler_power, self.boiler_ch, self.propane_price,
             *self.rates.values(), *self.persons, self.co2, self.erv_mode, self.return_time, self.erv_automation,
             self.radon_flag, self.erv_exhaust_out, self.boiler_burner, self.tess_eta, self.tess_tracker,
-            self.nearest_distance, self.nearest_direction} - {""})
+            self.nearest_distance, self.nearest_direction, *self.helpers.values()} - {""})
+
+
+def tuned(site: Site, raw: Mapping[str, float]) -> tuple[Site, dict]:
+    """The site with this tick's helper settings applied, and where each value came from. A
+    missing helper keeps the site's default. Values are clamped, never rejected: every low at
+    least the floor + 1 (the app acts before a thermostat hold does, and no Band can fail), the
+    away band at least 1 wide, the floor never under FLOOR_F."""
+    c, occ = site.comfort, site.occupancy
+    shown: dict[str, dict] = {}
+
+    def pick(key: str, default: float, least: float) -> float:
+        v = raw.get(key)
+        got = default if v is None else v
+        shown[key] = {"value": max(got, least), "source": "default" if v is None else "helper", "clamped": got < least}
+        return max(got, least)
+
+    floor = pick("floor", site.floor_f, FLOOR_F)
+    day, night = pick("comfort", c.day_lo, floor + 1), pick("night", c.night_lo, floor + 1)
+    basement = pick("basement", c.basement_f, floor + 1)
+    away_lo = pick("away_lo", occ.away.lo, floor + 1)
+    away_hi = pick("away_hi", occ.away.hi, away_lo + 1)
+    # One hi serves day and night, so a night low set over the day band lifts it.
+    comfort = replace(c, day_lo=day, day_hi=max(day + c.day_hi - c.day_lo, night + 1), night_lo=night,
+                      basement_f=basement, coast_lo=max(c.coast_lo, floor + 1))
+    from_helper = "away_lo" in raw or "away_hi" in raw
+    occ = replace(occ, away=Band(away_lo, away_hi), away_default=occ.away_default and not from_helper)
+    return replace(site, floor_f=floor, comfort=comfort, occupancy=occ), shown
 
 
 SITE = Site(
@@ -217,7 +247,7 @@ SITE = Site(
                               Room("Dining room"), Room("Mudroom")), "RAD_FIRST"),
         "BASEMENT": ZoneSensors((Room("Basement"),), "RAD_BASEMENT"),
     },
-    enabled="input_boolean.hvac_controller_enabled",
+    mode="input_select.hvac_controller_mode",
     status="sensor.hvac_controller_status",
     tou_band="sensor.unitil_time_of_use_band",
     airthings_temp="sensor.dining_room_temperature",
@@ -244,4 +274,7 @@ SITE = Site(
     nearest_direction="sensor.home_nearest_direction_of_travel",
     phones={"person.kodey_converse": "notify.mobile_app_kodeys_iphone",
             "person.maddy_converse": "notify.mobile_app_madelyns_iphone"},
+    helpers={"comfort": "input_number.hvac_comfort_temperature", "night": "input_number.hvac_night_temperature",
+             "basement": "input_number.hvac_basement_temperature", "floor": "input_number.hvac_floor_minimum",
+             "away_lo": "input_number.hvac_away_low", "away_hi": "input_number.hvac_away_high"},
 )

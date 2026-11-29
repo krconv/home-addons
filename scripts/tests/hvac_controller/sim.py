@@ -30,7 +30,8 @@ from tests.hvac.sim.scenarios import CALIBRATED, Scenario, Weather
 FLOOR = 64.0
 SETPOINT_RANGE = (64, 75)
 STATUS = "sensor.hvac_controller_status"
-ENABLED = "input_boolean.hvac_controller_enabled"
+SENSORS = "sensor.hvac_controller_"
+MODE = "input_select.hvac_controller_mode"
 # The weather fixture covers 11-16..11-23; the controller runs after the lab's test weeks ended,
 # so the same weekdays two weeks later replay it.
 WEATHER_SHIFT = timedelta(days=14)
@@ -143,7 +144,7 @@ class FakeHttp:
 
     async def post(self, path: str, body: dict):
         self.posts.append((self.world.now, path, json.loads(json.dumps(body, default=str))))
-        if self.spy and path != f"/states/{STATUS}":
+        if self.spy and not path.startswith(f"/states/{SENSORS}"):
             self.violations.append((self.world.now, path, body))
             raise AssertionError(f"dry run posted {path}")
         if path.startswith("/states/"):
@@ -268,7 +269,8 @@ def simulate(sc: CtlScenario, out_dir: str) -> Result:
                           poll_phase=base.poll_phases())
     world.set("input_select.airthings_location", AIRTHINGS_ROOM)
     world.now = sc.start
-    for e, v in ((hvac_engine.ENABLED, "on"), (ENABLED, "on"), (hvac_engine.AUTO_ENTITY, "on"),
+    for e, v in ((hvac_engine.ENABLED, "on"), (MODE, "Dry run" if sc.mode == "shadow" else "Live"),
+                 (hvac_engine.AUTO_ENTITY, "on"),
                  (hvac_engine.ERV_ENTITY, "Medium")):
         world.set(e, v)
 

@@ -21,17 +21,18 @@ def reading(v: float, coldest: float | None = None) -> Reading:
     return Reading(v, v if coldest is None else coldest, Tier.ROOM, ("r",))
 
 
-def snap(now=DAY, temps=None, tou="Mid-peak", available=True, enabled=True, setpoint=None, hp=HP_IDLE,
+def snap(now=DAY, temps=None, tou="Mid-peak", available=True, mode="dry", setpoint=None, hp=HP_IDLE,
          boiler=BOILER_ON, prices=PRICES) -> Snapshot:
     """Thermostats show their hold unless `setpoint` says otherwise."""
     temps = {z: reading(69.0) for z in ZONES} | (temps or {})
     obs = {c: TstatObs(True, "heat", setpoint or SITE.thermostats[c].hold_f, 68.0, "idle") if available
            else TstatObs(False) for c in CIRCUITS}
-    return Snapshot(now, enabled, temps, obs, tou, hp, boiler, prices)
+    return Snapshot(now, mode, temps, obs, tou, hp, boiler, prices)
 
 
 def run(s: Snapshot, mem: Mem = Mem(), dry_run=True, **kw):
-    return control.step(s, mem, SITE, dry_run, **kw)
+    """Live: the mode helper says Live and the add-on option permits it."""
+    return control.step(s if dry_run else replace(s, mode="live"), mem, SITE, not dry_run, **kw)
 
 
 def bounded(out) -> None:
@@ -190,12 +191,48 @@ def test_bounded_setpoints_in_every_branch(hour, t, tou):
             assert out.wants["HP"].on and out.wants["RAD_BASEMENT"].on, out.wants
 
 
-def test_kill_switch_holds_once_then_hands_off_in_live():
-    out = run(snap(enabled=False, setpoint=72), dry_run=False, honor_kill=True)
-    assert {s.source for s in out.switches} == set(CIRCUITS) and not any(s.on for s in out.switches)
-    again = run(snap(now=DAY + timedelta(minutes=10), enabled=False, setpoint=72), out.mem, dry_run=False,
-                honor_kill=True)
-    assert again.switches == () and again.status[0] == "disabled"
+def test_off_after_live_holds_once_then_hands_off():
+    live = run(snap(setpoint=72), dry_run=False)
+    assert live.live and live.mem.live and live.status[0] == "rules"
+    out = control.step(snap(now=DAY + timedelta(minutes=1), mode="off", setpoint=72), live.mem, SITE, True)
+    assert out.live and {s.source for s in out.switches} == set(CIRCUITS) and not any(s.on for s in out.switches)
+    assert out.status[0] == "off" and all(w.rule is Rule.KILL for w in out.wants.values())
+    again = control.step(snap(now=DAY + timedelta(minutes=10), mode="off", setpoint=72), out.mem, SITE, True)
+    assert again.switches == () and not again.live and again.status[0] == "off"
+
+
+def test_off_that_was_not_writing_writes_nothing():
+    dry = run(snap(setpoint=72))
+    for allowed in (True, False):
+        out = control.step(snap(now=DAY + timedelta(minutes=1), mode="off", setpoint=72), dry.mem, SITE, allowed)
+        assert out.switches == () and not out.live and out.status[0] == "off"
+        assert out.status[1]["control"] == {"mode": "off", "live_allowed": allowed, "writing": False}
+        assert out.mem.intent == {} and out.mem.latch == {}
+
+
+@pytest.mark.parametrize("mode, allowed, live, state", [
+    ("dry", False, False, "rules (dry)"),
+    ("dry", True, False, "rules (dry)"),
+    ("live", True, True, "rules"),
+    ("live", False, False, "rules (dry, live not allowed)"),
+])
+def test_mode_and_the_gate_decide_live_per_tick(mode, allowed, live, state):
+    s = snap(mode=mode, temps={"WEST": reading(67.5)})
+    out = control.step(s, Mem(), SITE, allowed, push=True)
+    assert out.live is live and out.push is live and out.mem.live is live and out.status[0] == state
+    assert out.status[1]["control"] == {"mode": mode, "live_allowed": allowed, "writing": live}
+    blocked = control.step(replace(s, mode="dry"), Mem(), SITE, allowed)
+    if not live:
+        assert (out.wants, out.switches, out.ch) == (blocked.wants, blocked.switches, blocked.ch)
+
+
+def test_a_mode_change_takes_effect_on_the_next_tick():
+    s = snap(temps={"WEST": reading(67.5)})
+    dry = control.step(s, Mem(), SITE, True)
+    live = control.step(replace(s, now=DAY + timedelta(minutes=1), mode="live"), dry.mem, SITE, True)
+    assert not dry.live and live.live and [x.source for x in live.switches] == ["HP"]
+    back = control.step(replace(s, now=DAY + timedelta(minutes=2)), live.mem, SITE, True)
+    assert not back.live and not back.mem.live
 
 
 def test_live_reconcile_waits_for_the_poll_and_caps_sends():
@@ -231,13 +268,16 @@ def test_sense_fuses_rooms_prefers_settled_airthings_and_falls_back_to_the_therm
         "climate.west_wing": _state("heat", now, temperature=66, current_temperature=67),
         "climate.basement": _state("unavailable", now),
         "sensor.unitil_time_of_use_band": _state("Mid-peak", now),
-        "input_boolean.hvac_controller_enabled": _state("on", now),
+        "input_select.hvac_controller_mode": _state("Live", now),
     }
     s = sense.read(st, now, SITE)
-    assert s.temps["EAST"] == Reading(66.5, 65.0, Tier.ROOM, ("Main bedroom", "South bedroom"))
+    assert s.temps["EAST"] == Reading(66.5, 65.0, Tier.ROOM, ("Main bedroom", "South bedroom"), "Main bedroom")
     assert s.temps["WEST"].tier is Tier.THERMOSTAT and s.temps["WEST"].coldest == 66.0
     assert s.temps["FIRST"].rooms == ("Nook",)
     assert isinstance(s.temps["BASEMENT"], Blind)
-    assert s.tou == "Mid-peak" and s.enabled
+    assert s.tou == "Mid-peak" and s.mode == "live"
+    for v, mode in (("Off", "off"), ("Dry run", "dry"), ("unavailable", "dry"), ("Bogus", "dry")):
+        assert sense.read({**st, "input_select.hvac_controller_mode": _state(v, now)}, now, SITE).mode == mode
+    assert sense.read({k: v for k, v in st.items() if "controller_mode" not in k}, now, SITE).mode == "dry"
     moving = {**st, "input_select.airthings_location": _state("Main bedroom", now - timedelta(minutes=30))}
     assert sense.read(moving, now, SITE).temps["EAST"].value == 67.0
