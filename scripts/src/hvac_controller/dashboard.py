@@ -12,7 +12,7 @@ DEG = "°F"
 NAMES = {"EAST": "East", "WEST": "West", "FIRST": "First", "BASEMENT": "Basement"}
 CIRCUIT_NAMES = {"HP": "Heat pump", "RAD_WEST": "West radiant", "RAD_FIRST": "First radiant",
                  "RAD_BASEMENT": "Basement radiant"}
-NOTICES = {"floor": "Floor at risk", "sensor": "Room sensors dead", "lockout": "Heat pump not heating",
+NOTICES = {"floor": "Under the floor", "sensor": "Room sensors dead", "lockout": "Heat pump not heating",
            "boiler": "Radiant heat not arriving"}
 SENSORS = {   # key -> (friendly name, icon)
     "heat_pump": ("HVAC heat pump", "mdi:heat-pump"),
@@ -151,6 +151,8 @@ def decision(state: str, a: Mapping) -> str:
     """One sentence for the phone's first screen: what is heating and why, or why nothing is."""
     if state.startswith("off"):
         return "Off: the controller is standing down"
+    if state == "hand-back":
+        return "Leaving Live: every thermostat back to its hold"
     writing, circuits = a["control"]["writing"], a["circuits"]
     on = [c for c in CIRCUITS if circuits[c]["on"]]
     if not on:

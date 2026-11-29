@@ -103,24 +103,24 @@ def test_lockout_zone_tiers_presence_and_erv():
 def test_the_notice_is_the_latest_one_sent():
     eps = {"sensor:WEST": {"since": "2026-11-30T10:00:00", "sent": "2026-11-30T10:00:00", "title": "WEST room sensors dead",
                            "message": "no WEST room sensor in 60 min", "pushed": False},
-           "floor:FIRST": {"since": "2026-11-30T18:12:00", "sent": "2026-11-30T18:17:00", "title": "FIRST near the floor",
-                           "message": "FIRST coldest room 64.9 F; floor guard calling for heat", "pushed": True},
+           "floor": {"since": "2026-11-30T17:47:00", "sent": "2026-11-30T18:17:00", "title": "House under the floor",
+                     "message": "FIRST 63.8 F, under 64 F with the floor guard calling for heat", "pushed": True},
            "lockout": {"since": "2026-11-30T18:30:00", "sent": None}}
     s, a = _status(notify=eps)[P + "notice"]
-    assert s == "Floor at risk, First 18:17"
+    assert s == "Under the floor 18:17"
     assert {k: a[k] for k in ("message", "at", "sent")} == {
-        "message": "FIRST coldest room 64.9 F; floor guard calling for heat", "at": "2026-11-30T18:17:00", "sent": True}
+        "message": "FIRST 63.8 F, under 64 F with the floor guard calling for heat", "at": "2026-11-30T18:17:00", "sent": True}
     assert _status(notify={})[P + "notice"][0] == "None"
 
 
 def test_notice_episodes_carry_the_message_and_whether_it_was_pushed():
-    s = snap(temps={"FIRST": FIRST_COLD})
-    mem = Mem(notify={"floor:FIRST": {"since": "2026-11-30T09:00:00", "sent": None, "clear": None}})
+    s = snap(temps={"FIRST": reading(66.0, coldest=63.8)})
+    mem = Mem(floor=["FIRST"], notify={"floor": {"since": "2026-11-30T09:00:00", "sent": None, "clear": None}})
     dry = control.step(replace(s, mode="live"), mem, SITE, False, push=True)
     live = control.step(replace(s, mode="live"), mem, SITE, True, push=True)
     assert dry.notices and not dry.push and live.notices and live.push
-    assert dry.status[1]["notify"]["floor:FIRST"].items() >= {"title": "FIRST near the floor", "pushed": False}.items()
-    assert live.status[1]["notify"]["floor:FIRST"]["pushed"] is True
+    assert dry.status[1]["notify"]["floor"].items() >= {"title": "House under the floor", "pushed": False}.items()
+    assert live.status[1]["notify"]["floor"]["pushed"] is True
 
 
 def test_long_states_are_cut_to_255():
