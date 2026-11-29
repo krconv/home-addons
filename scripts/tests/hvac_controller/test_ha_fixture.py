@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from src.hvac_controller import control, sense
 from src.hvac_controller.site import SITE
 from src.hvac_controller.types import Blind, BoilerObs, Mem, Reading, Tier
+from tests.hvac_controller.fixtures.build_ha_states import KEEP_ATTRS
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "ha_states.json")
 NOW = datetime(2026, 11, 27, 22, 0)
@@ -26,7 +27,7 @@ def test_fixture_covers_every_entity_the_controller_reads():
     with open(FIXTURE) as f:
         dump = json.load(f)
     assert {s["entity_id"] for s in dump["states"]} | set(dump["absent"]) == SITE.read_list()
-    assert all(set(s["attributes"]) <= {"temperature", "current_temperature", "hvac_action"} for s in dump["states"])
+    assert all(set(s["attributes"]) <= set(KEEP_ATTRS) for s in dump["states"])
 
 
 def test_sense_reads_the_recorded_states_into_expected_tiers():

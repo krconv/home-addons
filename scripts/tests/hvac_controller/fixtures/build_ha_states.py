@@ -15,7 +15,7 @@ from datetime import datetime
 
 from src.hvac_controller.site import SITE
 
-KEEP_ATTRS = ("temperature", "current_temperature", "hvac_action")
+KEEP_ATTRS = ("temperature", "current_temperature", "hvac_action", "latitude", "longitude")
 OUT = os.path.join(os.path.dirname(__file__), "ha_states.json")
 
 

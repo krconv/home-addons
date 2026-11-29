@@ -153,6 +153,10 @@ class Site:
     radon_flag: str = ""
     erv_exhaust_out: str = ""
     boiler_burner: str = ""
+    tess_eta: str = ""
+    tess_tracker: str = ""
+    nearest_distance: str = ""     # feet
+    nearest_direction: str = ""
     phones: Mapping[str, str] = field(default_factory=dict)   # person -> notify service, for live notices
     # zone.home; a site constant so a forecast never needs Home Assistant to answer first.
     location: tuple[float, float] = (43.2012, -71.6099)
@@ -186,7 +190,8 @@ class Site:
             self.enabled, self.tou_band, self.airthings_temp, self.airthings_location, self.outdoor,
             self.hp_compressor, self.hp_power, self.boiler_power, self.boiler_ch, self.propane_price,
             *self.rates.values(), *self.persons, self.co2, self.erv_mode, self.return_time, self.erv_automation,
-            self.radon_flag, self.erv_exhaust_out, self.boiler_burner} - {""})
+            self.radon_flag, self.erv_exhaust_out, self.boiler_burner, self.tess_eta, self.tess_tracker,
+            self.nearest_distance, self.nearest_direction} - {""})
 
 
 SITE = Site(
@@ -227,6 +232,10 @@ SITE = Site(
     radon_flag="binary_sensor.safety_high_radon_active",
     erv_exhaust_out="sensor.attic_erv_exhaust_output_temperature",
     boiler_burner="binary_sensor.boiler_burner",
+    tess_eta="sensor.tess_arrival_time",
+    tess_tracker="device_tracker.tess_location_tracker",
+    nearest_distance="sensor.home_nearest_distance",
+    nearest_direction="sensor.home_nearest_direction_of_travel",
     phones={"person.kodey_converse": "notify.mobile_app_kodeys_iphone",
             "person.maddy_converse": "notify.mobile_app_madelyns_iphone"},
 )

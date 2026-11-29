@@ -101,6 +101,10 @@ class PresenceObs:
     co2_room: Optional[str] = None
     erv_mode: Optional[str] = None
     return_at: Optional[datetime] = None   # an explicit return time, when one is set and ahead
+    tess_eta: Optional[datetime] = None    # the car's navigation ETA, wherever it is going
+    tess_km: Optional[float] = None        # the car's distance from home
+    nearest_km: Optional[float] = None     # the nearest person's distance from home
+    nearest_dir: Optional[str] = None      # ... and their direction of travel: "towards", "away_from", ...
 
 
 @dataclass(frozen=True)
