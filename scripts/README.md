@@ -80,7 +80,7 @@ hvac_controller:
 
 Owns the LED bar on every Inovelli Blue switch (VZM30/31/35/36) on the Zigbee2MQTT bridges. Two layers decide what each bar shows.
 
-**House setting.** A Home Assistant light, **Switch LED Bars** (`light.switch_led_bars`), made with MQTT discovery. Its color and brightness set the bar's color and brightness. Its effect dropdown has `solid` (the bar's normal level indicator in that color), the switches' built-in animations (pulse, chase, aurora, blink, falling, rising, siren and others), and red/green patterns: `christmas_checker` (each bar alternates LED by LED, flipped on every other switch), `christmas_alternate` (every other switch red, the rest green), `christmas_pulse` and `christmas_chase`. Off puts the factory indicator back (blue, 33% with the load on, 1% off). The light's retained state topic `scripts/leds/state` is the app's memory across restarts.
+**House setting.** A Home Assistant light, **Switch LED Bars** (`light.switch_led_bars`), made with MQTT discovery. Its color and brightness set the bar's color and brightness. Its effect dropdown has `solid` (the bar's normal level indicator in that color), the switches' built-in animations (pulse, chase, aurora, blink, falling, rising, siren and others), and red/green patterns: `christmas_checker` (each bar alternates LED by LED, flipped on every other switch), `christmas_alternate` (every other switch red, the rest green), `christmas_pulse` and `christmas_chase`. Off turns the bars dark (indicator intensity 0 with the load on and off), so they no longer show the dim level. The light's retained state topic `scripts/leds/state` is the app's memory across restarts.
 
 **Requests.** Anything can ask for a look on some rooms or switches, with a priority; on each switch the highest-priority request wins, and with none the house setting shows. A room is the part of the switch's Zigbee2MQTT name before "Switch" (`Kitchen Switch A` is in `kitchen`); the list is published retained on `scripts/leds/rooms`.
 
@@ -92,7 +92,7 @@ Owns the LED bar on every Inovelli Blue switch (VZM30/31/35/36) on the Zigbee2MQ
  "color": 0, "color_b": 85, "level": 100, "priority": 50, "expires_s": 600}
 ```
 
-All fields are optional. No `rooms` or `switches` means every switch. `effect` is `solid` (default), an animation, a pattern, or `off` (the factory indicator). `color` and `color_b` are Inovelli's 0-255 scale (0 red, 21 orange, 42 yellow, 85 green, 127 cyan, 170 blue, 212 purple, 234 pink, 255 white) or `{"h": 0-360, "s": 0-100}`; `color_b` alternates switches. `priority` defaults to 50.
+All fields are optional. No `rooms` or `switches` means every switch. `effect` is `solid` (default), an animation, a pattern, or `off` (bars dark). `color` and `color_b` are Inovelli's 0-255 scale (0 red, 21 orange, 42 yellow, 85 green, 127 cyan, 170 blue, 212 purple, 234 pink, 255 white) or `{"h": 0-360, "s": 0-100}`; `color_b` alternates switches. `priority` defaults to 50.
 
 **How a look is drawn.** Two of the switch's own features, from [Inovelli's parameter list](https://help.inovelli.com/en/articles/8189241-blue-series-dimmer-switch-parameters):
 
