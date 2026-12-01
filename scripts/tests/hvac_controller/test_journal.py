@@ -4,6 +4,7 @@ import json
 import logging
 from datetime import date, timedelta
 
+from src.hvac_controller import notify
 from src.hvac_controller.app import MIRROR_DAYS, ControllerApp, RestHttp, prune
 from tests.hvac_controller.test_app import NOW, CoreApi, core_api, live_mode  # noqa: F401  (fixtures)
 
@@ -74,7 +75,8 @@ def test_a_broken_mirror_never_costs_a_tick(core_api, tmp_path, caplog):
 
 
 def test_live_notices_need_the_notify_option_and_go_to_both_phones_when_nobody_is_known_home(core_api, tmp_path,
-                                                                                         live_mode):
+                                                                                         live_mode, monkeypatch):
+    monkeypatch.setattr(notify, "SENSOR_DEBOUNCE_MIN", 0.0)
     app = _app(core_api, tmp_path, {"hvac_controller": {"dry_run": False}}, [NOW])
     app.load()
     asyncio.run(app.tick())

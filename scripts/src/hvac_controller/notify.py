@@ -14,10 +14,11 @@ from datetime import datetime, timedelta
 from typing import Mapping, Optional
 
 from .site import MAX_CALL_F, Site
-from .types import RADIANT, Mem, Notice, Reading, Snapshot, Tier
+from .types import RADIANT, Mem, Notice, Reading, Snapshot
 
 CLEAR_MIN = 30.0
 FLOOR_DEBOUNCE_MIN = 30.0
+SENSOR_DEBOUNCE_MIN = 15.0   # a one-minute 'unavailable' blip isn't a dead sensor
 
 
 @dataclass(frozen=True)
@@ -47,10 +48,9 @@ def conditions(snap: Snapshot, mem: Mem, site: Site) -> list[Condition]:
         out.append(Condition("boiler", 30.0, "Radiant heat not arriving", f"{need}, {what}"))
     for z, cfg in site.zones.items():
         t = snap.temps[z]
-        if any(r.eye_level for r in cfg.rooms) and not (isinstance(t, Reading) and t.tier is Tier.ROOM):
-            out.append(Condition(f"sensor:{z}", 0.0, f"{z} room sensors dead",
-                                 f"no {z} room sensor in {site.limits.room_max_age_min:.0f} min; "
-                                 + ("thermostat reading only" if isinstance(t, Reading) else "zone is blind")))
+        if any(r.eye_level for r in cfg.rooms) and not isinstance(t, Reading):
+            out.append(Condition(f"sensor:{z}", SENSOR_DEBOUNCE_MIN, f"{z} room sensors dead",
+                                 f"no {z} room sensor in {site.limits.room_max_age_min:.0f} min; zone is blind"))
     return out
 
 
