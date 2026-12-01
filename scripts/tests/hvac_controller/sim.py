@@ -28,7 +28,7 @@ from tests.hvac.sim.house import HEATED, House, Lockout
 from tests.hvac.sim.scenarios import CALIBRATED, Scenario, Weather
 
 FLOOR = 64.0
-SETPOINT_RANGE = (64, 75)
+SETPOINT_RANGE = (62, 75)
 STATUS = "sensor.hvac_controller_status"
 SENSORS = "sensor.hvac_controller_"
 MODE = "input_select.hvac_controller_mode"

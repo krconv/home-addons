@@ -6,6 +6,7 @@ import pytest
 
 from src.hvac_controller import dashboard
 from src.hvac_controller.app import ControllerApp
+from src.hvac_controller.site import BACKSTOP_F
 from tests.hvac.sim import fake_ha
 from tests.hvac.sim.house import House
 from tests.hvac_controller.sim import (CO2_OUT, COMFORT_F, FLOOR, PERSONS, START, STATUS, TARIFF, Agenda, CtlScenario,
@@ -18,6 +19,13 @@ OWN = {f"/states/{STATUS}"} | {f"/states/sensor.hvac_controller_{k}" for k in da
 @pytest.fixture(scope="module")
 def shadow(tmp_path_factory):
     return simulate(CtlScenario("shadow_twin", mode="shadow", hours=48), str(tmp_path_factory.mktemp("shadow")))
+
+
+def _under_frozen_floor(lows: dict, cap: dict) -> dict:
+    """With the app dead, the thermostat holds alone: the basement's 62 hold (Kodey 12-01) is a
+    safety net, not the floor."""
+    floor = {z: (BACKSTOP_F if z == "BASEMENT" else FLOOR) for z in lows}
+    return {z: v for z, v in lows.items() if cap[z] >= floor[z] and v < floor[z]}
 
 
 def test_dry_run_holds_no_sender(tmp_path):
@@ -48,7 +56,7 @@ def test_shadow_twin_journals_intents_with_rule_and_divergence(shadow):
     intents = [j for j in shadow.journal if j["kind"] == "intent"]
     assert intents and all(j["dry_run"] and j["rule"] and "diverges" in j for j in intents)
     assert any(j["diverges"] for j in intents)
-    assert all(j["setpoint"] in (66, 68, 72, 74) and j["mode"] == "heat" for j in intents)
+    assert all(j["setpoint"] in (62, 66, 68, 72, 74) and j["mode"] == "heat" for j in intents)
     assert sum(j["kind"] == "sample" for j in shadow.journal) == 48 * 4
 
 
@@ -66,7 +74,7 @@ def test_live_controller_holds_the_floor_with_bounded_setpoints(tmp_path, name, 
     assert len(res.forks) == 6
     for t, rows in res.forks:
         frozen = room_min(rows, settle_min=0)
-        assert {z: v for z, v in frozen.items() if cap[z] >= FLOOR and v < FLOOR} == {}, (t, frozen)
+        assert _under_frozen_floor(frozen, cap) == {}, (t, frozen)
         assert standing_problems([{"t": t, "tstats": {}}] * 60 + rows) == []
 
 
@@ -181,7 +189,7 @@ def test_a_forecast_front_starts_recovery_before_the_thermometer_sees_it(front):
     assert len(good.forks) == 4
     cap = capacity_min(front["good"][1])
     for t, rows in good.forks:
-        assert {z: v for z, v in room_min(rows, settle_min=0).items() if cap[z] >= FLOOR and v < FLOOR} == {}, t
+        assert _under_frozen_floor(room_min(rows, settle_min=0), cap) == {}, t
 
 
 def test_a_forecast_outage_degrades_to_yesterday_and_still_holds_the_floor(front):

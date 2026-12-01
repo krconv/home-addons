@@ -13,7 +13,8 @@ from .types import CIRCUITS, FLOOR_F, ZONES, Band, Circuit, TouBand, Zone
 HOLD_MARGIN_F = 1.0
 # The lowest a coldest room may reach on thermostat holds alone, if the controller stops. Below
 # the controller's floor on purpose: a hold high enough to keep the floor fires propane on its own.
-BACKSTOP_F = 62.0
+# The basement hold is 62 (Kodey 12-01), so its room can reach about 60.
+BACKSTOP_F = 60.0
 MAX_CALL_F = 75
 
 
@@ -247,7 +248,7 @@ SITE = Site(
         "HP": Thermostat("climate.east_wing", hold_f=68, call_f=74, coldest_gap_f=3.0),
         "RAD_WEST": Thermostat("climate.west_wing", hold_f=66, call_f=72, coldest_gap_f=1.0),
         "RAD_FIRST": Thermostat("climate.first_floor", hold_f=66, call_f=72, coldest_gap_f=3.0),
-        "RAD_BASEMENT": Thermostat("climate.basement", hold_f=66, call_f=72, coldest_gap_f=1.0),
+        "RAD_BASEMENT": Thermostat("climate.basement", hold_f=62, call_f=72, coldest_gap_f=1.0),
     },
     zones={
         "EAST": ZoneSensors((_room("Main bedroom"), _room("South bedroom")), "HP"),
