@@ -310,3 +310,14 @@ def test_a_cool_north_bedroom_alone_does_not_run_the_heat_pump_but_its_floor_doe
     assert not out.wants["HP"].on and not out.wants["RAD_WEST"].on
     out = run(snap(temps={"WEST": reading(64.9)}))
     assert out.wants["HP"].on and out.wants["HP"].rule is Rule.FLOOR
+
+
+
+def test_a_steady_room_stays_fresh_while_its_detector_reports():
+    """12-01: the basement template held 65.4 for 81 min (its detector's 0.01 changes rounded away)."""
+    now, old = DAY, DAY - timedelta(minutes=80)
+    st = {"sensor.basement_eye_level_temperature": _state(65.4, old),
+          "sensor.basement_smoke_detector_temperature": _state(66.96, now)}
+    assert sense.read(st, now, SITE).temps["BASEMENT"].coldest == 65.4
+    st["sensor.basement_smoke_detector_temperature"] = _state(66.96, old)
+    assert isinstance(sense.read(st, now, SITE).temps["BASEMENT"], Blind)

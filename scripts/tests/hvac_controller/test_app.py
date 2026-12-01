@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from src.hvac_controller import app as controller_app
+from src.hvac_controller import notify
 from src.hvac_controller.app import ControllerApp, RestHttp
 
 NOW = datetime(2026, 11, 30, 10, 0)
@@ -71,7 +72,8 @@ def _app(core_api, tmp_path, opts):
                          clock=lambda: NOW, state_dir=str(tmp_path))
 
 
-def test_dry_run_is_the_default_and_posts_only_its_status_over_rest(core_api, tmp_path):
+def test_dry_run_is_the_default_and_posts_only_its_status_over_rest(core_api, tmp_path, monkeypatch):
+    monkeypatch.setattr(notify, "SENSOR_DEBOUNCE_MIN", 0.0)
     app = _app(core_api, tmp_path, {})
     app.load()
     asyncio.run(app.tick())

@@ -2,6 +2,12 @@
  "captured_at": "2026-11-27T22:00:00-05:00",
  "source": "2026-11-27",
  "absent": [
+  "sensor.basement_smoke_detector_temperature",
+  "sensor.living_room_smoke_detector_temperature",
+  "sensor.main_bedroom_smoke_detector_temperature",
+  "sensor.north_bedroom_smoke_detector_temperature",
+  "sensor.nook_smoke_detector_temperature",
+  "sensor.south_bedroom_smoke_detector_temperature",
   "sensor.basement_eye_level_temperature",
   "binary_sensor.safety_high_radon_active",
   "device_tracker.tess_location_tracker",

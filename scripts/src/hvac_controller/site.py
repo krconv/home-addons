@@ -39,7 +39,15 @@ class Thermostat:
 class Room:
     name: str                       # as in input_select.airthings_location
     eye_level: Optional[str] = None  # template helper, when the room has one
+    # The ceiling detector the template reads. The template rounds to 0.1 F, so in a steady room
+    # it can sit unwritten past the freshness limit while the detector keeps reporting.
+    detector: Optional[str] = None
 
+
+
+def _room(name: str) -> Room:
+    slug = name.lower().replace(" ", "_")
+    return Room(name, f"sensor.{slug}_eye_level_temperature", f"sensor.{slug}_smoke_detector_temperature")
 
 @dataclass(frozen=True)
 class ZoneSensors:
@@ -197,7 +205,7 @@ class Site:
             raise ValueError("comfort lows must be at least floor + 1")
 
     def read_list(self) -> frozenset[str]:
-        rooms = {r.eye_level for z in self.zones.values() for r in z.rooms if r.eye_level}
+        rooms = {e for z in self.zones.values() for r in z.rooms for e in (r.eye_level, r.detector) if e}
         return frozenset({t.entity for t in self.thermostats.values()} | rooms | {
             self.mode, self.tou_band, self.airthings_temp, self.airthings_location, self.outdoor,
             self.hp_compressor, self.hp_power, self.boiler_power, self.boiler_ch, self.propane_price,
@@ -242,13 +250,11 @@ SITE = Site(
         "RAD_BASEMENT": Thermostat("climate.basement", hold_f=66, call_f=72, coldest_gap_f=1.0),
     },
     zones={
-        "EAST": ZoneSensors((Room("Main bedroom", "sensor.main_bedroom_eye_level_temperature"),
-                             Room("South bedroom", "sensor.south_bedroom_eye_level_temperature")), "HP"),
-        "WEST": ZoneSensors((Room("North bedroom", "sensor.north_bedroom_eye_level_temperature"),), "RAD_WEST"),
-        "FIRST": ZoneSensors((Room("Living room", "sensor.living_room_eye_level_temperature"),
-                              Room("Nook", "sensor.nook_eye_level_temperature"),
+        "EAST": ZoneSensors((_room("Main bedroom"), _room("South bedroom")), "HP"),
+        "WEST": ZoneSensors((_room("North bedroom"),), "RAD_WEST"),
+        "FIRST": ZoneSensors((_room("Living room"), _room("Nook"),
                               Room("Dining room"), Room("Mudroom")), "RAD_FIRST"),
-        "BASEMENT": ZoneSensors((Room("Basement", "sensor.basement_eye_level_temperature"),), "RAD_BASEMENT"),
+        "BASEMENT": ZoneSensors((_room("Basement"),), "RAD_BASEMENT"),
     },
     mode="input_select.hvac_controller_mode",
     status="sensor.hvac_controller_status",

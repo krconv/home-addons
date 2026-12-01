@@ -109,8 +109,12 @@ def fuse_zone(zone: Zone, states: RawStates, now: datetime, site: Site) -> ZoneT
     airthings_room = _settled_airthings_room(states, now, site)
     rooms: dict[str, float] = {}
     for room in cfg.rooms:
-        entity = site.airthings_temp if room.name == airthings_room else room.eye_level
-        v = numeric(states.get(entity), now, site) if entity else None
+        if room.name == airthings_room:
+            v = numeric(states.get(site.airthings_temp), now, site)
+        elif room.eye_level:
+            v = numeric(states.get(room.eye_level), now, site, also=states.get(room.detector))
+        else:
+            v = None
         if v is not None:
             rooms[room.name] = v
     if rooms:
@@ -128,9 +132,13 @@ def _settled_airthings_room(states: RawStates, now: datetime, site: Site) -> Opt
     return room if (now - since).total_seconds() >= site.limits.airthings_settle_min * 60 else None
 
 
-def numeric(st: Optional[dict], now: datetime, site: Site) -> Optional[float]:
-    """A plausible, fresh temperature, or None."""
-    v = _fresh_float(st, now, site, site.limits.room_max_age_min)
+def numeric(st: Optional[dict], now: datetime, site: Site, also: Optional[dict] = None) -> Optional[float]:
+    """A plausible, fresh temperature, or None. With `also` (the source a template reads), either
+    one reporting recently counts as fresh."""
+    max_min = site.limits.room_max_age_min
+    v = _float(_state(st)) if also is not None and _is_fresh(also, now, site, max_min) else None
+    if v is None:
+        v = _fresh_float(st, now, site, max_min)
     return v if v is not None and site.limits.plausible_f[0] <= v <= site.limits.plausible_f[1] else None
 
 
