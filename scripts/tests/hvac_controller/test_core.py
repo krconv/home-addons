@@ -50,9 +50,9 @@ def test_band_rejects_lo_under_65():
     assert Band(65, 70).lo == 65
 
 
-def test_site_rejects_a_hold_that_leaves_the_coldest_room_under_the_floor():
+def test_site_rejects_a_hold_that_leaves_the_coldest_room_under_the_backstop():
     bad = Site(**{**SITE.__dict__, "thermostats": {
-        **SITE.thermostats, "RAD_FIRST": Thermostat("climate.first_floor", 66, 72, 3.0, 0.6)}})
+        **SITE.thermostats, "RAD_FIRST": Thermostat("climate.first_floor", 65, 72, 3.0)}})
     with pytest.raises(ValueError, match="RAD_FIRST hold"):
         bad.validate()
     SITE.validate()
@@ -276,7 +276,7 @@ def _state(v, t: datetime, **attrs):
     return {"state": str(v), "attributes": attrs, "last_changed": iso, "last_updated": iso, "last_reported": iso}
 
 
-def test_sense_fuses_rooms_prefers_settled_airthings_and_falls_back_to_the_thermostat():
+def test_sense_fuses_rooms_prefers_settled_airthings_and_never_reads_a_thermostat():
     now = DAY
     st = {
         "sensor.main_bedroom_eye_level_temperature": _state(66.0, now),
@@ -293,7 +293,7 @@ def test_sense_fuses_rooms_prefers_settled_airthings_and_falls_back_to_the_therm
     }
     s = sense.read(st, now, SITE)
     assert s.temps["EAST"] == Reading(66.5, 65.0, Tier.ROOM, ("Main bedroom", "South bedroom"), "Main bedroom")
-    assert s.temps["WEST"].tier is Tier.THERMOSTAT and s.temps["WEST"].coldest == 66.0
+    assert isinstance(s.temps["WEST"], Blind)        # stale room; the thermostat's 67 is ignored
     assert s.temps["FIRST"].rooms == ("Nook",)
     assert isinstance(s.temps["BASEMENT"], Blind)
     assert s.tou == "Mid-peak" and s.mode == "live"

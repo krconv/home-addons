@@ -11,6 +11,9 @@ from .types import CIRCUITS, FLOOR_F, ZONES, Band, Circuit, TouBand, Zone
 
 # A thermostat holds within its 0.5 deg F hysteresis of a whole-degree setpoint.
 HOLD_MARGIN_F = 1.0
+# The lowest a coldest room may reach on thermostat holds alone, if the controller stops. Below
+# the controller's floor on purpose: a hold high enough to keep the floor fires propane on its own.
+BACKSTOP_F = 62.0
 MAX_CALL_F = 75
 
 
@@ -18,16 +21,15 @@ MAX_CALL_F = 75
 class Thermostat:
     """What "off" and "on" mean on one thermostat, both in heat mode, whole degrees.
 
-    hold_f is the backstop the thermostat keeps by itself if the app stops; it must keep the
-    coldest credible room the thermostat speaks for above the floor, so it is set in the
-    thermostat's own reading: hold_f - coldest_gap_f - HOLD_MARGIN_F >= FLOOR_F.
+    hold_f is the backstop the thermostat keeps by itself if the app stops, set in the
+    thermostat's own reading: hold_f - coldest_gap_f - HOLD_MARGIN_F >= BACKSTOP_F. The controller
+    never reads the thermostats; their readings only matter to this backstop.
     call_f is a cap: a thermostat left calling heats to call_f and stops.
     """
     entity: str
     hold_f: int
     call_f: int
     coldest_gap_f: float   # thermostat reading minus its coldest room, worst case (night)
-    offset_f: float        # thermostat reading minus the zone's eye-level mean, typical
 
     def setpoint(self, on: bool) -> int:
         return self.call_f if on else self.hold_f
@@ -187,8 +189,8 @@ class Site:
         if set(self.thermostats) != set(CIRCUITS) or set(self.zones) != set(ZONES):
             raise ValueError("every circuit needs a thermostat and every zone sensors")
         for c, t in self.thermostats.items():
-            if t.hold_f - t.coldest_gap_f - HOLD_MARGIN_F < FLOOR_F:
-                raise ValueError(f"{c} hold {t.hold_f} leaves its coldest room under {FLOOR_F}")
+            if t.hold_f - t.coldest_gap_f - HOLD_MARGIN_F < BACKSTOP_F:
+                raise ValueError(f"{c} hold {t.hold_f} leaves its coldest room under {BACKSTOP_F}")
             if not t.hold_f + 2 <= t.call_f <= MAX_CALL_F:
                 raise ValueError(f"{c} call {t.call_f} must be in {t.hold_f + 2}..{MAX_CALL_F}")
         if min(self.comfort.day_lo, self.comfort.night_lo, self.comfort.basement_f) < FLOOR_F + 1:
@@ -234,10 +236,10 @@ def tuned(site: Site, raw: Mapping[str, float]) -> tuple[Site, dict]:
 SITE = Site(
     # Gaps from CONTEXT "Sensor offsets": main bedroom ~3 under East at night, dining ~3 under First.
     thermostats={
-        "HP": Thermostat("climate.east_wing", hold_f=68, call_f=74, coldest_gap_f=3.0, offset_f=1.8),
-        "RAD_WEST": Thermostat("climate.west_wing", hold_f=66, call_f=72, coldest_gap_f=1.0, offset_f=0.0),
-        "RAD_FIRST": Thermostat("climate.first_floor", hold_f=68, call_f=72, coldest_gap_f=3.0, offset_f=0.6),
-        "RAD_BASEMENT": Thermostat("climate.basement", hold_f=66, call_f=72, coldest_gap_f=1.0, offset_f=0.0),
+        "HP": Thermostat("climate.east_wing", hold_f=68, call_f=74, coldest_gap_f=3.0),
+        "RAD_WEST": Thermostat("climate.west_wing", hold_f=66, call_f=72, coldest_gap_f=1.0),
+        "RAD_FIRST": Thermostat("climate.first_floor", hold_f=66, call_f=72, coldest_gap_f=3.0),
+        "RAD_BASEMENT": Thermostat("climate.basement", hold_f=66, call_f=72, coldest_gap_f=1.0),
     },
     zones={
         "EAST": ZoneSensors((Room("Main bedroom", "sensor.main_bedroom_eye_level_temperature"),
@@ -246,7 +248,7 @@ SITE = Site(
         "FIRST": ZoneSensors((Room("Living room", "sensor.living_room_eye_level_temperature"),
                               Room("Nook", "sensor.nook_eye_level_temperature"),
                               Room("Dining room"), Room("Mudroom")), "RAD_FIRST"),
-        "BASEMENT": ZoneSensors((Room("Basement"),), "RAD_BASEMENT"),
+        "BASEMENT": ZoneSensors((Room("Basement", "sensor.basement_eye_level_temperature"),), "RAD_BASEMENT"),
     },
     mode="input_select.hvac_controller_mode",
     status="sensor.hvac_controller_status",

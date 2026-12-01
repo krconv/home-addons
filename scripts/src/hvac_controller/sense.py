@@ -26,7 +26,7 @@ def read(states: RawStates, now: datetime, site: Site) -> Snapshot:
     return Snapshot(
         now=now,
         mode=MODES.get(_state(states.get(site.mode)), "dry"),
-        temps={z: fuse_zone(z, states, now, site, tstats) for z in ZONES},
+        temps={z: fuse_zone(z, states, now, site) for z in ZONES},
         tstats=tstats,
         tou=tou if tou in TOU else None,
         hp=heat_pump(states, now, site),
@@ -102,11 +102,9 @@ def return_at(v, now: datetime) -> Optional[datetime]:
     return at if at is not None and at.tzinfo is None and at > now else None
 
 
-def fuse_zone(zone: Zone, states: RawStates, now: datetime, site: Site,
-              tstats: Mapping[str, TstatObs]) -> ZoneTemp:
-    """Eye-level rooms first; a settled Airthings replaces its room's template (never both).
-    With no fresh room, the thermostat's reading minus its offsets; with neither, Blind."""
-    lim = site.limits
+def fuse_zone(zone: Zone, states: RawStates, now: datetime, site: Site) -> ZoneTemp:
+    """Eye-level rooms; a settled Airthings replaces its room's template (never both). With no
+    fresh room, Blind: the thermostats' readings are never used."""
     cfg = site.zones[zone]
     airthings_room = _settled_airthings_room(states, now, site)
     rooms: dict[str, float] = {}
@@ -118,11 +116,7 @@ def fuse_zone(zone: Zone, states: RawStates, now: datetime, site: Site,
     if rooms:
         coldest = min(rooms, key=rooms.get)
         return Reading(round(mean(rooms.values()), 2), rooms[coldest], Tier.ROOM, tuple(rooms), coldest)
-    t = tstats[cfg.thermostat]
-    spec = site.thermostats[cfg.thermostat]
-    if t.reading is not None and lim.plausible_f[0] <= t.reading <= lim.plausible_f[1]:
-        return Reading(t.reading - spec.offset_f, t.reading - spec.coldest_gap_f, Tier.THERMOSTAT, ())
-    return Blind("no fresh room sensor and no thermostat reading")
+    return Blind("no fresh room sensor")
 
 
 def _settled_airthings_room(states: RawStates, now: datetime, site: Site) -> Optional[str]:

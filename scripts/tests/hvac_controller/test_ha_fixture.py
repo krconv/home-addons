@@ -33,9 +33,8 @@ def test_fixture_covers_every_entity_the_controller_reads():
 def test_sense_reads_the_recorded_states_into_expected_tiers():
     s = sense.read(_states(), NOW, SITE)
     tiers = {z: (t.tier, t.rooms) for z, t in s.temps.items() if isinstance(t, Reading)}
-    assert tiers == {"EAST": (Tier.THERMOSTAT, ()), "WEST": (Tier.THERMOSTAT, ()),
-                     "FIRST": (Tier.ROOM, ("Nook",)), "BASEMENT": (Tier.THERMOSTAT, ())}
-    assert s.temps["EAST"].value == 71 - SITE.thermostats["HP"].offset_f
+    assert tiers == {"FIRST": (Tier.ROOM, ("Nook",))}      # the eye-level templates weren't archived
+    assert all(isinstance(s.temps[z], Blind) for z in ("EAST", "WEST", "BASEMENT"))
     assert s.tstats["RAD_FIRST"].setpoint == 85 and s.tstats["HP"].action == "fan"
     assert s.boiler == BoilerObs(power=False, ch_f=None, burner=False)
     assert s.hp.compressor is False and round(s.hp.power_w) == 217
@@ -43,11 +42,9 @@ def test_sense_reads_the_recorded_states_into_expected_tiers():
     assert s.tou is None and s.mode == "dry"
 
 
-def test_missing_data_goes_blind_or_down_a_tier():
-    gone = sense.read(_states(drop=("climate.basement",)), NOW, SITE)
-    assert isinstance(gone.temps["BASEMENT"], Blind)
+def test_a_stale_room_goes_blind_rather_than_reading_the_thermostat():
     later = sense.read(_states(), NOW + timedelta(minutes=75), SITE)   # the Airthings row goes stale
-    assert later.temps["FIRST"].tier is Tier.THERMOSTAT
+    assert isinstance(later.temps["FIRST"], Blind)
 
 
 def test_a_dry_tick_over_the_recording_flags_foreign_setpoints_and_the_boiler():

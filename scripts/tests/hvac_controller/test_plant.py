@@ -151,7 +151,7 @@ def _live(setpoint, mem, minutes, mode="heat"):
 
 
 def test_live_override_is_honored_until_it_returns_to_ours_or_the_daily_clear():
-    ok = _live(68, Mem(), 0)
+    ok = _live(66, Mem(), 0)
     assert "RAD_FIRST" in ok.mem.confirmed
     manual = _live(71, ok.mem, 1)
     assert manual.mem.override["RAD_FIRST"]["setpoint"] == 71
@@ -171,7 +171,7 @@ def test_live_override_is_honored_until_it_returns_to_ours_or_the_daily_clear():
 
 def test_unconfirmed_or_unknown_values_are_not_overrides():
     assert _live(71, Mem(), 0).mem.override == {}                    # never confirmed: ours gets sent
-    ok = _live(68, Mem(), 0)
+    ok = _live(66, Mem(), 0)
     assert _live(None, ok.mem, 1).mem.override == {}                 # heat with no setpoint: attrs dropped
 
 
