@@ -46,7 +46,7 @@ ROOMS = {
     "Living room": ("FIRST", -0.5, "sensor.living_room_eye_level_temperature", -0.3),
     "Nook": ("FIRST", +0.3, "sensor.nook_eye_level_temperature", +0.2),
     "Dining room": ("FIRST", -2.5, None, 0.0),
-    "Basement": ("BASEMENT", 0.0, None, 0.0),
+    "Basement": ("BASEMENT", 0.0, "sensor.basement_eye_level_temperature", 0.0),
 }
 AIRTHINGS_ROOM = "Main bedroom"
 # The tariff (CONTEXT "Energy prices"): what the meter charges, whether or not HA's helpers show it.

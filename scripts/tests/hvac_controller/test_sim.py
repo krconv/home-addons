@@ -93,7 +93,10 @@ def test_lockout_hands_the_house_to_radiant_without_toggling_east(tmp_path):
     assert any(c["on"] and c["rule"] == "policy.radiant_backup" for c in upstairs)
     assert bounded_problems(res) == [] and standing_problems(res.rows) == []   # East never leaves heat
     cap, lows = capacity_min(sc), room_min(res.rows)
-    assert all(lows[z] >= min(FLOOR, cap[z]) - 0.5 for z in lows), (lows, cap)
+    # The unsensed dining room runs 2.5 under First's air. Since the First hold dropped to 66
+    # (Kodey 11-30: no propane from the thermostat's own backstop) nothing pre-warms it overnight.
+    slack = {"FIRST": 1.0}
+    assert all(lows[z] >= min(FLOOR, cap[z]) - slack.get(z, 0.5) for z in lows), (lows, cap)
 
 
 def test_boiler_reboot_is_reasserted_live_and_journaled_dry(tmp_path):

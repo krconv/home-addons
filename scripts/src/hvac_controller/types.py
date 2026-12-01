@@ -37,7 +37,6 @@ Mode = Literal["off", "dry", "live"]
 
 class Tier(str, Enum):
     ROOM = "room"              # eye-level templates and/or a settled Airthings
-    THERMOSTAT = "thermostat"  # the thermostat's own reading, offset-corrected
 
 
 @dataclass(frozen=True)

@@ -23,7 +23,7 @@ class CoreApi(BaseHTTPRequestHandler):
     states = [
         _st("climate.east_wing", "heat", temperature=68, current_temperature=67),
         _st("climate.west_wing", "heat", temperature=66, current_temperature=66),
-        _st("climate.first_floor", "heat", temperature=66, current_temperature=68),
+        _st("climate.first_floor", "heat", temperature=68, current_temperature=68),
         _st("climate.basement", "heat", temperature=68, current_temperature=68),
         _st("sensor.main_bedroom_eye_level_temperature", "65.1"),
         _st("sensor.unitil_time_of_use_band", "Mid-peak"),
@@ -80,11 +80,11 @@ def test_dry_run_is_the_default_and_posts_only_its_status_over_rest(core_api, tm
     assert len(paths) == 16 and all(p.startswith("/api/states/sensor.hvac_controller_") for p in paths)
     status = CoreApi.posts[0][1]
     assert status["state"] == "rules (dry)"
-    assert status["attributes"]["circuits"]["HP"]["rule"] == "guard.floor"   # main bedroom 65.1
+    assert status["attributes"]["circuits"]["HP"]["rule"] == "policy.call"   # main bedroom 65.1
     journal = [json.loads(line) for line in open(app.log_path)]
     assert {j["kind"] for j in journal} == {"tick", "intent", "sample", "presence", "forecast", "erv", "notify"}
     notices = [j for j in journal if j["kind"] == "notify"]
-    assert {j["key"] for j in notices} == {"sensor:WEST", "sensor:FIRST"}   # only the main bedroom reports
+    assert {j["key"] for j in notices} == {"sensor:WEST", "sensor:FIRST", "sensor:BASEMENT"}   # only the main bedroom reports
     assert not any(j["sent"] for j in notices)
     assert app.log_path.startswith(str(tmp_path / "shadow"))
 
@@ -97,7 +97,7 @@ def test_live_sends_mode_then_setpoint(core_api, tmp_path, live_mode):
     sent = [(p, b) for p, b in CoreApi.posts if p.startswith("/api/services/")]
     first = [x for x in sent if x[1]["entity_id"] == "climate.first_floor"]
     assert first == [("/api/services/climate/set_hvac_mode", {"entity_id": "climate.first_floor", "hvac_mode": "heat"}),
-                     ("/api/services/climate/set_temperature", {"entity_id": "climate.first_floor", "temperature": 68})]
+                     ("/api/services/climate/set_temperature", {"entity_id": "climate.first_floor", "temperature": 66})]
     assert all(b.get("hvac_mode", "heat") == "heat" for _, b in sent)
 
 

@@ -32,7 +32,7 @@ def test_every_tick_journals_a_tick_line_and_mirrors_it_per_day(core_api, tmp_pa
     ticks = [j for j in mirrored if j["kind"] == "tick"]
     assert len(ticks) == 2
     t = ticks[0]
-    assert t["mode"] == "rules (dry)" and t["want"]["HP"] == [True, 74, "guard.floor"]
+    assert t["mode"] == "rules (dry)" and t["want"]["HP"] == [True, 74, "policy.call"]
     assert t["obs"]["RAD_WEST"] == ["heat", 66, None] and t["tier"]["EAST"] == "room"
     assert t["erv"] == ["Medium", None, "unknown"] and t["presence"] == "home"
     assert not any(j["kind"] == "call" for j in mirrored)
@@ -88,9 +88,9 @@ def test_live_notices_need_the_notify_option_and_go_to_both_phones_when_nobody_i
     sent = [(p, b["data"]["tag"]) for p, b in CoreApi.posts if "/notify/" in p]
     assert sorted(sent) == sorted((f"/api/services/notify/{phone}", key)
                                   for phone in ("mobile_app_kodeys_iphone", "mobile_app_madelyns_iphone")
-                                  for key in ("sensor:WEST", "sensor:FIRST"))
+                                  for key in ("sensor:WEST", "sensor:FIRST", "sensor:BASEMENT"))
     journal = _lines(app.log_path)
     calls = [j for j in journal if j["kind"] == "call"]
     assert len(calls) == len([p for p, _ in CoreApi.posts if p.startswith("/api/services/")])
     asyncio.run(app.tick())
-    assert len([p for p, _ in CoreApi.posts if "/notify/" in p]) == 4   # at most once per episode
+    assert len([p for p, _ in CoreApi.posts if "/notify/" in p]) == 6   # at most once per episode

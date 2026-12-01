@@ -77,11 +77,9 @@ def test_lockout_notifies_after_thirty_minutes_without_heat():
     assert got == [(20, "lockout")]
 
 
-def test_dead_room_sensors_notify_for_zones_that_have_them_only():
-    thermostat_only = Reading(68.0, 67.0, Tier.THERMOSTAT, ())
-    got, _ = ticks(lambda t: snap(now=t, temps={"WEST": thermostat_only, "EAST": Blind("x"),
-                                                "BASEMENT": thermostat_only}), 3)
-    assert sorted(k for _, k in got) == ["sensor:EAST", "sensor:WEST"]   # the basement has no eye-level helper
+def test_a_zone_with_no_fresh_room_sensor_notifies():
+    got, _ = ticks(lambda t: snap(now=t, temps={"WEST": Blind("x"), "BASEMENT": Blind("x")}), 3)
+    assert sorted(k for _, k in got) == ["sensor:BASEMENT", "sensor:WEST"]
 
 
 def test_update_is_at_most_once_per_episode_under_a_restart():
