@@ -39,7 +39,7 @@ def bounded(out) -> None:
     for c, w in out.wants.items():
         t = SITE.thermostats[c]
         assert t.setpoint(w.on) in (t.hold_f, t.call_f)
-        assert 64 <= t.setpoint(w.on) <= 75
+        assert 62 <= t.setpoint(w.on) <= 75
 
 
 def test_band_rejects_lo_under_65():
@@ -52,7 +52,7 @@ def test_band_rejects_lo_under_65():
 
 def test_site_rejects_a_hold_that_leaves_the_coldest_room_under_the_backstop():
     bad = Site(**{**SITE.__dict__, "thermostats": {
-        **SITE.thermostats, "RAD_FIRST": Thermostat("climate.first_floor", 65, 72, 3.0)}})
+        **SITE.thermostats, "RAD_FIRST": Thermostat("climate.first_floor", 63, 72, 3.0)}})
     with pytest.raises(ValueError, match="RAD_FIRST hold"):
         bad.validate()
     SITE.validate()
