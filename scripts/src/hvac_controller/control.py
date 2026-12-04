@@ -250,6 +250,10 @@ def _hp(policy: Policy, temps: Mapping[str, float], target: float, soon_peak: bo
         latch: tuple[bool, int], min_run: int, peak_hold: bool = False) -> Want:
     """Under an On-peak hold a run carried over from the pre-peak charge stops at the swing top
     instead of finishing its minimum run."""
+    if blocked and blocked.startswith("heat pump locked out"):
+        # Only a running compressor clears a lockout, and the East hold (64) is too low to call by
+        # itself, so the controller keeps calling; a locked compressor draws nothing.
+        return Want(True, Rule.UNUSABLE, f"{blocked}: calling so a recovery shows; radiant backs it up")
     if blocked:
         return Want(False, Rule.UNUSABLE, f"{blocked}: radiant backs it up")
     zs = {z: temps[z] for z in HP_COMFORT if z in temps}
@@ -294,7 +298,7 @@ def guards(want: Wants, snap: Snapshot, mem: Mem, blocked: Mapping[Circuit, str]
             out[c] = Want(False, Rule.BLIND, f"{'/'.join(temps)} blind: thermostat hold keeps the floor")
         elif cold and c not in blocked:
             out[c] = Want(True, Rule.FLOOR, f"{cold[0]} coldest room {readings[cold[0]].coldest:.1f}")
-        elif c in blocked and out[c].on:
+        elif c in blocked and out[c].on and out[c].rule is not Rule.UNUSABLE:   # a lockout probe stays
             out[c] = Want(False, Rule.UNUSABLE, blocked[c])
         elif hot and out[c].on:
             out[c] = Want(False, Rule.HI_STOP, f"{hot[0]} {readings[hot[0]].value:.1f} at or over {hi:.1f}")

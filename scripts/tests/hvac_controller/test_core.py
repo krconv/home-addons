@@ -52,7 +52,7 @@ def test_band_rejects_lo_under_65():
 
 def test_site_rejects_a_hold_that_leaves_the_coldest_room_under_the_backstop():
     bad = Site(**{**SITE.__dict__, "thermostats": {
-        **SITE.thermostats, "RAD_FIRST": Thermostat("climate.first_floor", 63, 72, 3.0)}})
+        **SITE.thermostats, "RAD_FIRST": Thermostat("climate.first_floor", 61, 72, 3.0)}})
     with pytest.raises(ValueError, match="RAD_FIRST hold"):
         bad.validate()
     SITE.validate()

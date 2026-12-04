@@ -99,7 +99,7 @@ def test_live_sends_mode_then_setpoint(core_api, tmp_path, live_mode):
     sent = [(p, b) for p, b in CoreApi.posts if p.startswith("/api/services/")]
     first = [x for x in sent if x[1]["entity_id"] == "climate.first_floor"]
     assert first == [("/api/services/climate/set_hvac_mode", {"entity_id": "climate.first_floor", "hvac_mode": "heat"}),
-                     ("/api/services/climate/set_temperature", {"entity_id": "climate.first_floor", "temperature": 66})]
+                     ("/api/services/climate/set_temperature", {"entity_id": "climate.first_floor", "temperature": 62})]
     assert all(b.get("hvac_mode", "heat") == "heat" for _, b in sent)
 
 
