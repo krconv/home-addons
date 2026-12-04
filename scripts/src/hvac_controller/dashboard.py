@@ -63,10 +63,12 @@ def _circuit(c: Mapping) -> dict:
 
 
 def heat_pump(c: Mapping, lockout: str, writing: bool) -> Flat:
-    if c["on"]:
+    if lockout == "locked":
+        s = "Locked out: calling for recovery" if c["on"] else "Off: lockout"
+    elif c["on"]:
         s = f"{'Running' if writing else 'Would run'} at {c['setpoint']} {DEG}"
     else:
-        s = "Off: lockout" if lockout == "locked" else "Off"
+        s = "Off"
     return s, _circuit(c)
 
 

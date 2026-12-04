@@ -22,10 +22,9 @@ def shadow(tmp_path_factory):
 
 
 def _under_frozen_floor(lows: dict, cap: dict) -> dict:
-    """With the app dead, the thermostat holds alone: the basement's 62 hold (Kodey 12-01) is a
-    safety net, not the floor."""
-    floor = {z: (BACKSTOP_F if z == "BASEMENT" else FLOOR) for z in lows}
-    return {z: v for z, v in lows.items() if cap[z] >= floor[z] and v < floor[z]}
+    """With the app dead, the thermostat holds alone, and they're only safety nets (Kodey
+    12-01/12-04), so BACKSTOP_F is the bound, not the floor."""
+    return {z: v for z, v in lows.items() if cap[z] >= BACKSTOP_F and v < BACKSTOP_F}
 
 
 def test_dry_run_holds_no_sender(tmp_path):
@@ -56,7 +55,7 @@ def test_shadow_twin_journals_intents_with_rule_and_divergence(shadow):
     intents = [j for j in shadow.journal if j["kind"] == "intent"]
     assert intents and all(j["dry_run"] and j["rule"] and "diverges" in j for j in intents)
     assert any(j["diverges"] for j in intents)
-    assert all(j["setpoint"] in (62, 66, 68, 72, 74) and j["mode"] == "heat" for j in intents)
+    assert all(j["setpoint"] in (62, 64, 72, 74) and j["mode"] == "heat" for j in intents)
     assert sum(j["kind"] == "sample" for j in shadow.journal) == 48 * 4
 
 
