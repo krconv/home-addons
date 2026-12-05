@@ -15,13 +15,13 @@ Two layers decide what each bar shows:
 A look is drawn with two of the switch's own features:
 
 - The indicator: the bar that shows the dim level. Its color and brightness are parameters
-  (P95-P98 for the whole bar, P60-P93 per LED), stored in the switch, so they follow the load's
-  level and on/off, survive a power cut, and never flash. A steady color or pattern uses only
-  this.
+  (P95-P98 for the whole bar, P60-P93 per LED, P259 one LED with the load off), stored in the
+  switch, so they follow the load's level and on/off, survive a power cut, and never flash. A
+  steady color uses only this. A timed sequence (christmas) changes the indicator's color every
+  few seconds; a ticker reconciles at each step.
 - A notification (`led_effect`): an animation that covers the whole bar. Only animated effects
   use it, on top of an indicator in the same color, so the switch never shows another color
-  when it briefly drops the animation to show a level change. A timed sequence (christmas_falling)
-  swaps the animation every few seconds over a fixed indicator; a ticker reconciles at each step.
+  when it briefly drops the animation to show a level change.
 
 The reconcile loop writes only what differs from what each switch last reported (or was just
 sent), restarts from the top on every change, and runs every 10 minutes to put back anything
@@ -80,22 +80,19 @@ ANIMATIONS = [
     "slow_blink", "medium_blink", "fast_blink", "slow_falling", "medium_falling", "fast_falling",
     "slow_rising", "medium_rising", "fast_rising", "slow_siren", "fast_siren",
 ]
-# Patterns with their own colors: (kind, effect, color A, color B).
-PATTERNS = {
-    "christmas_checker": ("checker", "solid", RED, GREEN),
-    "christmas_alternate": ("alternate", "solid", RED, GREEN),
-    "christmas_pulse": ("alternate", "pulse", RED, GREEN),
-    "christmas_chase": ("alternate", "chase", RED, GREEN),
-}
-FALLING = "slow_falling"
-# Timed sequences: (seconds per step, steps of (animation, color)). Every switch plays the same
-# step at once; the indicator stays in the first step's color.
+# Timed sequences: (seconds per step, the indicator color of each step). Every switch shows the
+# same step at once; only the bar's color changes between steps.
 SEQUENCES = {
-    "christmas_falling": (2.0, ((FALLING, RED), (FALLING, GREEN))),
+    "christmas": (2.0, (RED, GREEN)),
 }
-EFFECTS = ["solid"] + ANIMATIONS + list(PATTERNS) + list(SEQUENCES)
+# The indicator keys a sequence step changes.
+STEP_KEYS = frozenset({"ledColorWhenOn", "ledColorWhenOff"})
+EFFECTS = ["solid"] + ANIMATIONS + list(SEQUENCES)
 # The animations that also exist as single-LED effects (Zigbee2MQTT individual_led_effect).
 LED_ANIMATIONS = ["pulse", "chase", "aurora", "fast_blink", "slow_blink"]
+# onOffLedMode: with "One", a switch whose load is off lights only one LED of the bar.
+ONE_LED, ALL_LEDS = "One", "All"
+REQUEST_FIELDS = {"rooms", "switches", "led", "effect", "color", "level", "priority", "expires_s"}
 
 _instance: "LedsApp | None" = None
 
@@ -105,27 +102,27 @@ def instance() -> "LedsApp | None":
     return _instance
 
 
-# One step of a timed sequence: (animation, color).
-Step = tuple[str, int]
-
-
 @dataclass(frozen=True)
 class Look:
     """What one bar should show.
 
-    kind: off (bars dark), bar (one color), alternate (every other switch color_b) or
-    checker (LEDs alternate color/color_b, flipped on every other switch). effect: "solid" or
-    an animation. level: brightness 1-100. steps: for a timed sequence, the (animation, color)
-    the notification cycles through, step_s seconds each; effect and color are the first step.
+    kind: off (bars dark) or bar. effect: "solid" or an animation. level: brightness 1-100.
+    steps: for a timed sequence, the colors the indicator cycles through, step_s seconds each;
+    color is the first step.
     """
 
     kind: str = "off"
     effect: str = "solid"
     color: int = FACTORY_COLOR
-    color_b: int = FACTORY_COLOR
     level: int = FACTORY_ON_INTENSITY
-    steps: tuple[Step, ...] = ()
+    steps: tuple[int, ...] = ()
     step_s: float = 0.0
+
+    def color_at(self, elapsed: float) -> int:
+        """The color `elapsed` seconds into a sequence (the color, for anything else)."""
+        if not self.steps:
+            return self.color
+        return self.steps[int(elapsed / self.step_s) % len(self.steps)]
 
 
 OFF = Look()
@@ -143,6 +140,8 @@ class SwitchLook:
 Effect = tuple[str, int, int]
 # The bar's notification on a switch, or None for no notification.
 Notification = Effect | None
+# An indicator parameter value: a number, or an enum name such as onOffLedMode's.
+Value = int | str
 
 
 @dataclass(frozen=True)
@@ -165,21 +164,15 @@ class Notifications:
         return cls(tuple(bar) if bar else None, tuple(leds))
 
 
-def look_for(effect: str, color: int, level: int, color_b: int | None = None) -> Look:
+def look_for(effect: str, color: int, level: int) -> Look:
     if effect == "off":
         return OFF
-    if effect in PATTERNS:
-        kind, fx, a, b = PATTERNS[effect]
-        return Look(kind, fx, a, b, level)
     if effect in SEQUENCES:
         step_s, steps = SEQUENCES[effect]
-        fx, color = steps[0]
-        return Look("bar", fx, color, color, level, steps, step_s)
+        return Look("bar", "solid", steps[0], level, steps, step_s)
     if effect != "solid" and effect not in ANIMATIONS:
         raise ValueError(f"unknown effect {effect!r}")
-    if color_b is not None:
-        return Look("alternate", effect, color, color_b, level)
-    return Look("bar", effect, color, color, level)
+    return Look("bar", effect, color, level)
 
 
 def inovelli_color(hue: float, saturation: float) -> int:
@@ -196,47 +189,42 @@ def parse_color(value) -> int:
     return max(0, min(255, int(value)))
 
 
-def indicator(look: Look, index: int) -> dict[str, int]:
-    """The indicator parameters (Zigbee2MQTT keys) that draw `look` on switch number `index`."""
+def indicator(look: Look, elapsed: float = 0.0) -> dict[str, Value]:
+    """The indicator parameters (Zigbee2MQTT keys) that draw `look`; a sequence shows the step
+    `elapsed` seconds in."""
     if look.kind == "off":
         color, on, off = FACTORY_COLOR, 0, 0
     else:
-        color = look.color_b if look.kind == "alternate" and index % 2 == 1 else look.color
+        color = look.color_at(elapsed)
         on, off = look.level, min(look.level, FACTORY_OFF_INTENSITY)
-    params = {
+    params: dict[str, Value] = {
         "ledColorWhenOn": color, "ledColorWhenOff": color,
         "ledIntensityWhenOn": on, "ledIntensityWhenOff": off,
+        "onOffLedMode": ONE_LED,
     }
-    flip = index % 2 == 1
     for n in range(1, LEDS_PER_BAR + 1):
-        if look.kind == "checker":
-            led_color = look.color if (n % 2 == 1) != flip else look.color_b
-        else:
-            led_color = SYNC_COLOR
-        params[f"defaultLed{n}ColorWhenOn"] = led_color
-        params[f"defaultLed{n}ColorWhenOff"] = led_color
+        params[f"defaultLed{n}ColorWhenOn"] = SYNC_COLOR
+        params[f"defaultLed{n}ColorWhenOff"] = SYNC_COLOR
         params[f"defaultLed{n}IntensityWhenOn"] = SYNC_INTENSITY
         params[f"defaultLed{n}IntensityWhenOff"] = SYNC_INTENSITY
     return params
 
 
-def notification(look: Look, index: int, elapsed: float = 0.0) -> Notification:
-    """The animation `look` runs on switch number `index`, or None. A sequence plays the step
-    `elapsed` seconds in."""
+def notification(look: Look) -> Notification:
+    """The animation `look` runs, or None."""
     if look.kind == "off" or look.effect == "solid":
         return None
-    if look.steps:
-        effect, color = look.steps[int(elapsed / look.step_s) % len(look.steps)]
-        return (effect, color, look.level)
-    color = look.color_b if look.kind == "alternate" and index % 2 == 1 else look.color
-    return (look.effect, color, look.level)
+    return (look.effect, look.color, look.level)
 
 
-def switch_indicator(look: SwitchLook, index: int) -> dict[str, int]:
+def switch_indicator(look: SwitchLook, elapsed: float = 0.0) -> dict[str, Value]:
     """`indicator()` for the bar, with each single LED's color and level shown whether the
     load is on or off."""
-    params = indicator(look.bar, index)
+    params = indicator(look.bar, elapsed)
     lit = {n for n, _ in look.leds}
+    if lit:
+        # With one LED, a switch whose load is off would hide the single LEDs.
+        params["onOffLedMode"] = ALL_LEDS
     for state in ("On", "Off") if lit else ():
         # A bar intensity of 0 turns off every LED, single ones too. Keep the bar at 1 and
         # turn the other LEDs off one by one instead.
@@ -251,9 +239,9 @@ def switch_indicator(look: SwitchLook, index: int) -> dict[str, int]:
     return params
 
 
-def switch_notifications(look: SwitchLook, index: int, elapsed: float = 0.0) -> Notifications:
+def switch_notifications(look: SwitchLook) -> Notifications:
     return Notifications(
-        notification(look.bar, index, elapsed),
+        notification(look.bar),
         tuple((n, (led.effect, led.color, led.level)) for n, led in look.leds
               if led.effect != "solid"),
     )
@@ -345,11 +333,13 @@ class Request:
     def parse(cls, request_id: str, data: dict, now: float) -> "Request":
         """From the MQTT/in-process form:
         {"rooms": ["Kitchen"], "switches": ["Nook Switch"], "led": 7, "effect": "pulse",
-         "color": 0 or {"h": 0, "s": 100}, "color_b": 85, "level": 100,
-         "priority": 50, "expires_s": 600}
-        effect may be "solid", an animation, a pattern, a sequence or "off" (bars dark); with `led`, only
+         "color": 0 or {"h": 0, "s": 100}, "level": 100, "priority": 50, "expires_s": 600}
+        effect may be "solid", an animation, a sequence or "off" (bars dark); with `led`, only
         "solid" or one of LED_ANIMATIONS.
         """
+        unknown = set(data) - REQUEST_FIELDS
+        if unknown:
+            raise ValueError(f"unknown fields {sorted(unknown)}")
         effect = str(data.get("effect", "solid"))
         led = data.get("led")
         if led is not None:
@@ -357,14 +347,10 @@ class Request:
                 raise ValueError(f"led must be 1-{LEDS_PER_BAR}, got {led!r}")
             if effect != "solid" and effect not in LED_ANIMATIONS:
                 raise ValueError(f"effect {effect!r} can't be shown on one LED")
-            if "color_b" in data:
-                raise ValueError("color_b can't be shown on one LED")
-        color_b = data.get("color_b")
         look = look_for(
             effect,
             parse_color(data.get("color", RED)),
             max(1, min(100, int(data.get("level", 100)))),
-            None if color_b is None else parse_color(color_b),
         )
         expires_s = data.get("expires_s")
         return cls(
@@ -402,8 +388,8 @@ def room_of(device: zigbee.ZigBeeDevice) -> str:
 
 def desired_groups(switches: list[zigbee.ZigBeeDevice]) -> dict[tuple[str, str], frozenset[str]]:
     """The members (IEEEs) each app-owned group should have, by (base topic, group name).
-    Even/odd is the switch's index in `switches`, the parity `indicator()` and `notification()`
-    use. Every network with switches gets all three, empty if no switch belongs."""
+    Even/odd is the switch's index in `switches`. Every network with switches gets all three,
+    empty if no switch belongs."""
     members: dict[tuple[str, str], set[str]] = {}
     for d in switches:
         for name in GROUPS:
@@ -428,6 +414,7 @@ class Message:
     group: bool
     applied: Callable[[], None] = lambda: None
     touched: frozenset[str] = frozenset()  # switches (IEEEs) whose bar this changes
+    step: bool = False  # only a sequence step: keep it out of the log and the saved file
 
 
 @dataclass
@@ -435,12 +422,14 @@ class Plan:
     """What one switch should get in this reconcile; group sends remove from it."""
 
     device: zigbee.ZigBeeDevice
-    target: dict[str, int]
-    needs: dict[str, int]  # indicator keys still to send
+    target: dict[str, Value]
+    needs: dict[str, Value]  # indicator keys still to send
+    stepping: bool  # its bar shows a sequence
     want: Notifications
     had: Notifications | str
     notify: bool  # its bar notification still to send
     bar_cleared: bool = False  # a bar clear_effect goes to it in this reconcile
+    reading: set[str] = field(default_factory=set)  # keys it reports in this reconcile
 
 
 @dataclass
@@ -452,11 +441,11 @@ class LedsApp:
     requests: dict[str, Request] = field(default_factory=dict)
     # Indicator values sent since the last resync, by IEEE. Compared before what the switch
     # reported, so a quick second change doesn't resend what Zigbee2MQTT hasn't echoed yet.
-    written: dict[str, dict[str, int]] = field(default_factory=dict)
+    written: dict[str, dict[str, Value]] = field(default_factory=dict)
     # Every indicator value ever sent, by IEEE; saved to INDICATOR_FILE. The bottom layer of
     # what a switch has: Zigbee2MQTT doesn't retain device state, so after a restart a switch
     # reports nothing until it next talks, and without this every parameter would be rewritten.
-    sent: dict[str, dict[str, int]] = field(default_factory=dict)
+    sent: dict[str, dict[str, Value]] = field(default_factory=dict)
     indicator_file: str = INDICATOR_FILE
     # The notifications on each switch (by IEEE) as far as the app knows; saved to STATE_FILE.
     notifications: dict[str, Notifications] = field(default_factory=dict)
@@ -466,6 +455,11 @@ class LedsApp:
     _step_periods: frozenset[float] = field(default=frozenset(), init=False, repr=False)
     # Reconciles at each step of a showing sequence.
     _ticker: asyncio.Task | None = field(default=None, init=False, repr=False)
+    # Keys a sequence step wrote by group and nothing has read back since, by IEEE: what those
+    # switches report for them is stale, so `sent` is trusted instead.
+    _unread: dict[str, set[str]] = field(default_factory=dict, init=False, repr=False)
+    # `sent` changed by more than sequence steps since it was last saved.
+    _sent_dirty: bool = field(default=False, init=False, repr=False)
 
     async def initialize(self) -> None:
         global _instance
@@ -533,7 +527,8 @@ class LedsApp:
             with open(self.indicator_file) as f:
                 saved = json.load(f)
             self.sent = {
-                ieee: {k: int(v) for k, v in params.items()} for ieee, params in saved.items()
+                ieee: {k: v if isinstance(v, str) else int(v) for k, v in params.items()}
+                for ieee, params in saved.items()
             }
         except FileNotFoundError:
             pass
@@ -600,11 +595,12 @@ class LedsApp:
             self.logger.info(f"LED request {rid!r} expired")
             del self.requests[rid]
 
-    def _current(self, device: zigbee.ZigBeeDevice) -> dict:
-        """What the switch has: what it reported, over what was ever sent, under what was just
-        sent (and not echoed yet)."""
+    def _current(self, device: zigbee.ZigBeeDevice, stale: frozenset[str] = frozenset()) -> dict:
+        """What the switch has: what it reported (except `stale` keys), over what was ever sent,
+        under what was just sent (and not echoed yet)."""
         ieee = device.ieee_address
-        return self.sent.get(ieee, {}) | device.state.properties | self.written.get(ieee, {})
+        reported = {k: v for k, v in device.state.properties.items() if k not in stale}
+        return self.sent.get(ieee, {}) | reported | self.written.get(ieee, {})
 
     # Reconcile.
 
@@ -621,16 +617,19 @@ class LedsApp:
         self._arm_next_expiry(now)
         switches = self._switches()
         changed: set[str] = set()
-        counts = {"group": 0, "unicast": 0, "indicator": 0}
+        counts = {"group": 0, "unicast": 0, "other": 0}
         try:
             queues = self._plan(switches, now)
             await asyncio.gather(*(self._drain(q, changed, counts) for q in queues.values()))
         finally:
-            self._save_sent()
+            # A sequence step changes every bar every few seconds; keep that out of the log and
+            # off the disk. A restart then may send one step again.
+            if self._sent_dirty or self._sequence_start is None:
+                self._save_sent()
+                self._sent_dirty = False
             if changed:
                 self._save_notifications()
-                # A sequence step changes every bar every few seconds; keep that out of the log.
-                quiet = self._sequence_start is not None and not counts["indicator"]
+                quiet = self._sequence_start is not None and not counts["other"]
                 self.logger.log(
                     logging.DEBUG if quiet else logging.INFO,
                     f"Updated LED bars on {len(changed)} of {len(switches)} switches "
@@ -644,20 +643,23 @@ class LedsApp:
         plans: dict[str, Plan] = {}
         looks = [self._desired(device, now) for device in switches]
         elapsed = self._sequence_clock([lk.bar for lk in looks], now)
-        for i, (device, look) in enumerate(zip(switches, looks)):
+        for device, look in zip(switches, looks):
             ieee = device.ieee_address
-            target = switch_indicator(look, i)
+            target = switch_indicator(look, elapsed)
+            stepping = bool(look.bar.steps)
+            stale = frozenset(self._unread.get(ieee, ())) | (STEP_KEYS if stepping else frozenset())
             # Remember what the switch reported too, so after a restart its values are known
             # before it talks again.
             reported = device.state.properties
             known = self.sent.setdefault(ieee, {})
-            for k in target:
-                if isinstance(reported.get(k), int):
+            for k in target.keys() - stale:
+                if isinstance(reported.get(k), (int, str)) and known.get(k) != reported[k]:
                     known[k] = reported[k]
-            current = self._current(device)
-            want, had = switch_notifications(look, i, elapsed), self.notifications.get(ieee, "unknown")
+                    self._sent_dirty = True
+            current = self._current(device, stale)
+            want, had = switch_notifications(look), self.notifications.get(ieee, "unknown")
             plans[ieee] = Plan(device, target, {k: v for k, v in target.items() if current.get(k) != v},
-                               want, had, want.bar != _bar(had))
+                               stepping, want, had, want.bar != _bar(had))
 
         groups = {key: [plans[ieee] for ieee in sorted(members)]
                   for key, members in self._usable_groups(switches).items()}
@@ -680,16 +682,29 @@ class LedsApp:
             for m in members:
                 for k in payload:
                     m.needs.pop(k, None)
+            stepping = all(m.stepping for m in members)
             for chunk in chunks(payload):
-                writes[base].append(Message(f"{base}/{name}/set", chunk, True,
-                                            self._wrote(members, chunk), touched))
-                # Members don't report a group write; a group read makes each one report.
-                reads[base].append(Message(f"{base}/{name}/get", {k: "" for k in chunk}, True))
+                # Members don't report a group write; a group read makes each one report. Not
+                # for a sequence's steps: that would be a broadcast and a reply from every member
+                # every few seconds. What was sent stands in for their reports until it ends.
+                read = [k for k in chunk if not (stepping and k in STEP_KEYS)]
+                writes[base].append(Message(
+                    f"{base}/{name}/set", chunk, True,
+                    self._wrote(members, chunk, unread=chunk.keys() - set(read), step=not read),
+                    touched, step=not read))
+                if read:
+                    reads[base].append(Message(f"{base}/{name}/get", {k: "" for k in read}, True,
+                                               self._read(members, read)))
+                    for m in members:
+                        m.reading |= set(read)
         for p in plans.values():
+            step = p.stepping and p.needs.keys() <= STEP_KEYS
+            p.reading |= p.needs.keys()  # a switch reports what it's sent itself
             for chunk in chunks(p.needs):
                 writes[p.device.base_topic].append(Message(
                     f"{p.device.base_topic}/{p.device.friendly_name}/set", chunk, False,
-                    self._wrote([p], chunk), frozenset([p.device.ieee_address])))
+                    self._wrote([p], chunk, step=step), frozenset([p.device.ieee_address]), step))
+        self._read_back_unread(plans, groups, reads)
 
         # Groups carry only bar notifications; single LEDs are per switch anyway.
         for (base, name), members in groups.items():
@@ -758,13 +773,50 @@ class LedsApp:
                                     frozenset([ieee])))
         return messages
 
-    def _wrote(self, members: list[Plan], params: dict[str, int]) -> Callable[[], None]:
+    def _wrote(self, members: list[Plan], params: dict[str, Value], unread: frozenset[str] = frozenset(),
+               step: bool = False) -> Callable[[], None]:
+        """Bookkeeping for a write of `params` to `members`; `unread` are the keys it doesn't
+        read back."""
         def applied() -> None:
             for m in members:
                 ieee = m.device.ieee_address
                 self.written.setdefault(ieee, {}).update(params)
                 self.sent.setdefault(ieee, {}).update(params)
+                stale = (self._unread.pop(ieee, set()) - params.keys()) | unread
+                if stale:
+                    self._unread[ieee] = stale
+            if not step:
+                self._sent_dirty = True
         return applied
+
+    def _read(self, members: list[Plan], keys) -> Callable[[], None]:
+        def applied() -> None:
+            for m in members:
+                ieee = m.device.ieee_address
+                stale = self._unread.pop(ieee, set()) - set(keys)
+                if stale:
+                    self._unread[ieee] = stale
+        return applied
+
+    def _read_back_unread(self, plans: dict[str, Plan], groups: dict[tuple[str, str], list[Plan]],
+                          reads: dict[str, list[Message]]) -> None:
+        """Once a sequence stops showing, read back what its steps wrote, so the switches'
+        reports count again: by group where every member needs the same read, else each switch."""
+        pending = {ieee: frozenset(keys - plans[ieee].reading) for ieee, keys in self._unread.items()
+                   if ieee in plans and not plans[ieee].stepping and keys - plans[ieee].reading}
+        for (base, name), members in groups.items():
+            keys = pending.get(members[0].device.ieee_address)
+            if keys and len(members) >= GROUP_MIN and all(
+                    pending.get(m.device.ieee_address) == keys for m in members):
+                reads[base].append(Message(f"{base}/{name}/get", {k: "" for k in sorted(keys)},
+                                           True, self._read(members, keys)))
+                for m in members:
+                    del pending[m.device.ieee_address]
+        for ieee, keys in pending.items():
+            d = plans[ieee].device
+            reads[d.base_topic].append(Message(f"{d.base_topic}/{d.friendly_name}/get",
+                                               {k: "" for k in sorted(keys)}, False,
+                                               self._read([plans[ieee]], keys)))
 
     async def _drain(self, queue: list[Message], changed: set[str], counts: dict[str, int]) -> None:
         """Send one network's messages in order, paced."""
@@ -785,9 +837,7 @@ class LedsApp:
             message.applied()
             changed |= message.touched
             counts["group" if message.group else "unicast"] += 1
-            if message.topic.endswith("/set") and not any(k.endswith("led_effect")
-                                                          for k in message.payload):
-                counts["indicator"] += 1
+            counts["other"] += not message.step
 
     # Sequences.
 
