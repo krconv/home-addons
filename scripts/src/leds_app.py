@@ -20,7 +20,8 @@ A look is drawn with two of the switch's own features:
   this.
 - A notification (`led_effect`): an animation that covers the whole bar. Only animated effects
   use it, on top of an indicator in the same color, so the switch never shows another color
-  when it briefly drops the animation to show a level change.
+  when it briefly drops the animation to show a level change. A timed sequence (christmas_falling)
+  swaps the animation every few seconds over a fixed indicator; a ticker reconciles at each step.
 
 The reconcile loop writes only what differs from what each switch last reported (or was just
 sent), restarts from the top on every change, and runs every 10 minutes to put back anything
@@ -60,6 +61,7 @@ GROUP_OPTIONS = {"homeassistant": {"light": {"enabled_by_default": False}}}
 DEBOUNCE_S = 0.5
 REJOIN_SETTLE_S = 5
 RESYNC_S = 600
+SEQUENCE_MARGIN_S = 0.02
 # Inovelli's "until cleared" notification duration.
 FOREVER = 255
 # Inovelli's color scale: 0 red, 21 orange, 42 yellow, 85 green, 127 cyan, 170 blue,
@@ -85,7 +87,13 @@ PATTERNS = {
     "christmas_pulse": ("alternate", "pulse", RED, GREEN),
     "christmas_chase": ("alternate", "chase", RED, GREEN),
 }
-EFFECTS = ["solid"] + ANIMATIONS + list(PATTERNS)
+FALLING = "medium_falling"
+# Timed sequences: (seconds per step, steps of (animation, color)). Every switch plays the same
+# step at once; the indicator stays in the first step's color.
+SEQUENCES = {
+    "christmas_falling": (5.0, ((FALLING, RED), (FALLING, GREEN))),
+}
+EFFECTS = ["solid"] + ANIMATIONS + list(PATTERNS) + list(SEQUENCES)
 # The animations that also exist as single-LED effects (Zigbee2MQTT individual_led_effect).
 LED_ANIMATIONS = ["pulse", "chase", "aurora", "fast_blink", "slow_blink"]
 
@@ -97,13 +105,18 @@ def instance() -> "LedsApp | None":
     return _instance
 
 
+# One step of a timed sequence: (animation, color).
+Step = tuple[str, int]
+
+
 @dataclass(frozen=True)
 class Look:
     """What one bar should show.
 
     kind: off (bars dark), bar (one color), alternate (every other switch color_b) or
     checker (LEDs alternate color/color_b, flipped on every other switch). effect: "solid" or
-    an animation. level: brightness 1-100.
+    an animation. level: brightness 1-100. steps: for a timed sequence, the (animation, color)
+    the notification cycles through, step_s seconds each; effect and color are the first step.
     """
 
     kind: str = "off"
@@ -111,6 +124,8 @@ class Look:
     color: int = FACTORY_COLOR
     color_b: int = FACTORY_COLOR
     level: int = FACTORY_ON_INTENSITY
+    steps: tuple[Step, ...] = ()
+    step_s: float = 0.0
 
 
 OFF = Look()
@@ -156,6 +171,10 @@ def look_for(effect: str, color: int, level: int, color_b: int | None = None) ->
     if effect in PATTERNS:
         kind, fx, a, b = PATTERNS[effect]
         return Look(kind, fx, a, b, level)
+    if effect in SEQUENCES:
+        step_s, steps = SEQUENCES[effect]
+        fx, color = steps[0]
+        return Look("bar", fx, color, color, level, steps, step_s)
     if effect != "solid" and effect not in ANIMATIONS:
         raise ValueError(f"unknown effect {effect!r}")
     if color_b is not None:
@@ -201,10 +220,14 @@ def indicator(look: Look, index: int) -> dict[str, int]:
     return params
 
 
-def notification(look: Look, index: int) -> Notification:
-    """The animation `look` runs on switch number `index`, or None."""
+def notification(look: Look, index: int, elapsed: float = 0.0) -> Notification:
+    """The animation `look` runs on switch number `index`, or None. A sequence plays the step
+    `elapsed` seconds in."""
     if look.kind == "off" or look.effect == "solid":
         return None
+    if look.steps:
+        effect, color = look.steps[int(elapsed / look.step_s) % len(look.steps)]
+        return (effect, color, look.level)
     color = look.color_b if look.kind == "alternate" and index % 2 == 1 else look.color
     return (look.effect, color, look.level)
 
@@ -228,9 +251,9 @@ def switch_indicator(look: SwitchLook, index: int) -> dict[str, int]:
     return params
 
 
-def switch_notifications(look: SwitchLook, index: int) -> Notifications:
+def switch_notifications(look: SwitchLook, index: int, elapsed: float = 0.0) -> Notifications:
     return Notifications(
-        notification(look.bar, index),
+        notification(look.bar, index, elapsed),
         tuple((n, (led.effect, led.color, led.level)) for n, led in look.leds
               if led.effect != "solid"),
     )
@@ -324,7 +347,7 @@ class Request:
         {"rooms": ["Kitchen"], "switches": ["Nook Switch"], "led": 7, "effect": "pulse",
          "color": 0 or {"h": 0, "s": 100}, "color_b": 85, "level": 100,
          "priority": 50, "expires_s": 600}
-        effect may be "solid", an animation, a pattern or "off" (bars dark); with `led`, only
+        effect may be "solid", an animation, a pattern, a sequence or "off" (bars dark); with `led`, only
         "solid" or one of LED_ANIMATIONS.
         """
         effect = str(data.get("effect", "solid"))
@@ -438,6 +461,11 @@ class LedsApp:
     # The notifications on each switch (by IEEE) as far as the app knows; saved to STATE_FILE.
     notifications: dict[str, Notifications] = field(default_factory=dict)
     state_file: str = STATE_FILE
+    # When the running sequence started (time.monotonic()), or None with no sequence showing.
+    _sequence_start: float | None = field(default=None, init=False, repr=False)
+    _step_periods: frozenset[float] = field(default=frozenset(), init=False, repr=False)
+    # Reconciles at each step of a showing sequence.
+    _ticker: asyncio.Task | None = field(default=None, init=False, repr=False)
 
     async def initialize(self) -> None:
         global _instance
@@ -593,7 +621,7 @@ class LedsApp:
         self._arm_next_expiry(now)
         switches = self._switches()
         changed: set[str] = set()
-        counts = {"group": 0, "unicast": 0}
+        counts = {"group": 0, "unicast": 0, "indicator": 0}
         try:
             queues = self._plan(switches, now)
             await asyncio.gather(*(self._drain(q, changed, counts) for q in queues.values()))
@@ -601,7 +629,10 @@ class LedsApp:
             self._save_sent()
             if changed:
                 self._save_notifications()
-                self.logger.info(
+                # A sequence step changes every bar every few seconds; keep that out of the log.
+                quiet = self._sequence_start is not None and not counts["indicator"]
+                self.logger.log(
+                    logging.DEBUG if quiet else logging.INFO,
                     f"Updated LED bars on {len(changed)} of {len(switches)} switches "
                     f"({counts['group']} group, {counts['unicast']} unicast messages)"
                 )
@@ -611,9 +642,10 @@ class LedsApp:
         their read-backs, then each switch) before any notification, so an animation always
         starts on top of an indicator in its own color."""
         plans: dict[str, Plan] = {}
-        for i, device in enumerate(switches):
+        looks = [self._desired(device, now) for device in switches]
+        elapsed = self._sequence_clock([lk.bar for lk in looks], now)
+        for i, (device, look) in enumerate(zip(switches, looks)):
             ieee = device.ieee_address
-            look = self._desired(device, now)
             target = switch_indicator(look, i)
             # Remember what the switch reported too, so after a restart its values are known
             # before it talks again.
@@ -623,7 +655,7 @@ class LedsApp:
                 if isinstance(reported.get(k), int):
                     known[k] = reported[k]
             current = self._current(device)
-            want, had = switch_notifications(look, i), self.notifications.get(ieee, "unknown")
+            want, had = switch_notifications(look, i, elapsed), self.notifications.get(ieee, "unknown")
             plans[ieee] = Plan(device, target, {k: v for k, v in target.items() if current.get(k) != v},
                                want, had, want.bar != _bar(had))
 
@@ -753,6 +785,37 @@ class LedsApp:
             message.applied()
             changed |= message.touched
             counts["group" if message.group else "unicast"] += 1
+            if message.topic.endswith("/set") and not any(k.endswith("led_effect")
+                                                          for k in message.payload):
+                counts["indicator"] += 1
+
+    # Sequences.
+
+    def _sequence_clock(self, looks: list[Look], now: float) -> float:
+        """Seconds into the running sequence; starts the ticker when a sequence starts showing
+        and stops it when none is left."""
+        self._step_periods = frozenset(lk.step_s for lk in looks if lk.steps)
+        if not self._step_periods:
+            self._sequence_start = None
+            if self._ticker:
+                self._ticker.cancel()
+                self._ticker = None
+            return 0.0
+        if self._sequence_start is None:
+            self._sequence_start = now
+        if self._ticker is None or self._ticker.done():
+            self._ticker = asyncio.create_task(self._tick_forever())
+        return now - self._sequence_start
+
+    async def _tick_forever(self) -> None:
+        """Reconcile at every step boundary of whichever sequences are showing. The step comes
+        from the clock, so a late or cancelled reconcile can't drift the switches apart."""
+        while self._sequence_start is not None and self._step_periods:
+            elapsed = time.monotonic() - self._sequence_start
+            # Just past the boundary, so the reconcile lands in the new step.
+            await asyncio.sleep(min((int(elapsed / p) + 1) * p - elapsed for p in self._step_periods)
+                                + SEQUENCE_MARGIN_S)
+            self._schedule_reconcile(0)
 
     # Groups.
 
