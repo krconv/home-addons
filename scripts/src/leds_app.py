@@ -87,11 +87,11 @@ PATTERNS = {
     "christmas_pulse": ("alternate", "pulse", RED, GREEN),
     "christmas_chase": ("alternate", "chase", RED, GREEN),
 }
-FALLING = "medium_falling"
+FALLING = "slow_falling"
 # Timed sequences: (seconds per step, steps of (animation, color)). Every switch plays the same
 # step at once; the indicator stays in the first step's color.
 SEQUENCES = {
-    "christmas_falling": (5.0, ((FALLING, RED), (FALLING, GREEN))),
+    "christmas_falling": (2.0, ((FALLING, RED), (FALLING, GREEN))),
 }
 EFFECTS = ["solid"] + ANIMATIONS + list(PATTERNS) + list(SEQUENCES)
 # The animations that also exist as single-LED effects (Zigbee2MQTT individual_led_effect).

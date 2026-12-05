@@ -7,10 +7,11 @@ import pytest
 from src import leds_app, zigbee
 from src.leds_app import (EFFECTS, OFF, LedsApp, Look, Notifications, Request, Setting, chunks,
                           desired_groups, indicator, inovelli_color, look_for, notification,
-                          notification_payloads, room_of, SwitchLook, switch_indicator)
+                          notification_payloads, room_of, SwitchLook, switch_indicator, SEQUENCES, FALLING)
 
 FACTORY = indicator(Look(kind="bar"), 0)
 DARK = indicator(OFF, 0)
+STEP = SEQUENCES["christmas_falling"][0]
 
 
 def device(name, base="zigbee2mqtt-a", ieee=None, model="VZM31-SN", manufacturer="Inovelli",
@@ -735,7 +736,7 @@ def test_a_lit_bar_keeps_its_own_intensities_under_a_led():
 # Sequences.
 
 def falling(color):
-    return {"led_effect": {"effect": "medium_falling", "color": color, "level": 100,
+    return {"led_effect": {"effect": FALLING, "color": color, "level": 100,
                            "duration": 255}}
 
 
@@ -753,9 +754,9 @@ def clock(monkeypatch):
 def test_falling_alternates_red_and_green_every_step():
     look = look_for("christmas_falling", 170, 100)
     assert indicator(look, 0)["ledColorWhenOn"] == 0 and indicator(look, 1)["ledColorWhenOn"] == 0
-    assert [notification(look, i, t) for i, t in ((0, 0), (1, 4.9), (0, 5), (1, 9.9), (0, 10))] == [
-        ("medium_falling", 0, 100), ("medium_falling", 0, 100), ("medium_falling", 85, 100),
-        ("medium_falling", 85, 100), ("medium_falling", 0, 100)]
+    assert [notification(look, i, t) for i, t in ((0, 0), (1, STEP - 0.1), (0, STEP), (1, 2 * STEP - 0.1), (0, 2 * STEP))] == [
+        (FALLING, 0, 100), (FALLING, 0, 100), (FALLING, 85, 100),
+        (FALLING, 85, 100), (FALLING, 0, 100)]
     assert "christmas_falling" in EFFECTS
 
 
@@ -771,12 +772,12 @@ def test_falling_steps_are_one_group_led_effect_per_network(make_app, clock):
     written, sent = json.dumps(a.written), json.dumps(a.sent)
     for color in (85, 0, 85):
         a._mqtt.clear()
-        clock[0] += 5
+        clock[0] += STEP
         run(a, lambda: a._schedule_reconcile(0))
         for base in bases:
             assert a._mqtt.messages(base) == [("leds_all/set", falling(color))]
         assert json.dumps(a.written) == written and json.dumps(a.sent) == sent
-    assert all(n.bar == ("medium_falling", 85, 100) for n in a.notifications.values())
+    assert all(n.bar == (FALLING, 85, 100) for n in a.notifications.values())
 
 
 def test_a_reconcile_within_a_step_sends_nothing(make_app, clock):
@@ -792,7 +793,7 @@ def test_a_reconcile_within_a_step_sends_nothing(make_app, clock):
 def test_switching_away_from_falling_stops_the_ticker_and_clears_it(make_app, clock):
     a = make_app(network(3), groups="desired")
     run(a, lambda: a._set({"state": "ON", "effect": "christmas_falling"}))
-    clock[0] += 5
+    clock[0] += STEP
     run(a, lambda: a._schedule_reconcile(0))
     a._mqtt.clear()
     run(a, lambda: a._set({"effect": "solid"}))
@@ -809,7 +810,7 @@ def test_a_falling_request_alternates_on_its_switch_only(make_app, clock):
     assert a._mqtt.sets() == [("Nook Switch", RED_BAR), ("Nook Switch", falling(0))]
     for color in (85, 0):
         a._mqtt.clear()
-        clock[0] += 5
+        clock[0] += STEP
         run(a, lambda: a._schedule_reconcile(0))
         assert a._mqtt.sets() == [("Nook Switch", falling(color))]
     run(a, lambda: a.release("xmas"))
@@ -819,7 +820,7 @@ def test_a_falling_request_alternates_on_its_switch_only(make_app, clock):
 def test_restart_mid_falling_rewrites_no_indicators(make_app, clock):
     a = make_app(network(3), groups="desired")
     run(a, lambda: a._set({"state": "ON", "effect": "christmas_falling"}))
-    clock[0] += 5
+    clock[0] += STEP
     run(a, lambda: a._schedule_reconcile(0))
     b = make_app([device(d.friendly_name, base=d.base_topic, ieee=d.ieee_address, props={})
                   for d in network(3)], known=False, groups="desired")
@@ -847,5 +848,5 @@ def test_the_ticker_advances_steps_on_its_own(make_app, monkeypatch):
     asyncio.run(go())
     effects = [p["led_effect"] for n, p in a._mqtt.messages("zigbee2mqtt-a") if "led_effect" in p]
     assert [(e["effect"], e["color"]) for e in effects] == [
-        ("medium_falling", 0), ("medium_falling", 85), ("medium_falling", 0), ("clear_effect", 0)]
+        (FALLING, 0), (FALLING, 85), (FALLING, 0), ("clear_effect", 0)]
     assert a._ticker is None
