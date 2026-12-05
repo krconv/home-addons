@@ -178,7 +178,7 @@ def test_rooms_come_from_switch_names():
 
 def test_off_turns_the_bars_dark():
     assert (DARK["ledIntensityWhenOn"], DARK["ledIntensityWhenOff"]) == (0, 0)
-    assert DARK["defaultLed3ColorWhenOn"] == 255 and DARK["defaultLed3IntensityWhenOff"] == 101
+    assert DARK["defaultLed3ColorWhenOn"] == 255 and DARK["defaultLed3IntensityWhenOn"] == 101
     assert notification(OFF) is None
 
 
@@ -187,7 +187,10 @@ def test_solid_is_indicator_only_and_follows_brightness():
     p = indicator(look)
     assert (p["ledColorWhenOn"], p["ledColorWhenOff"]) == (85, 85)
     assert (p["ledIntensityWhenOn"], p["ledIntensityWhenOff"]) == (40, 1)
-    assert p["onOffLedMode"] == "One"
+    assert p["onOffLedMode"] == "All"
+    assert p["defaultLed1IntensityWhenOff"] == 101
+    assert all(p[f"defaultLed{n}IntensityWhenOff"] == 0 for n in range(2, 8))
+    assert all(p[f"defaultLed{n}IntensityWhenOn"] == 101 for n in range(1, 8))
     assert notification(look) is None
 
 
@@ -605,7 +608,7 @@ def test_solid_led_writes_only_that_led_on_that_switch(make_app):
     a = make_app(with_dining())
     run(a, lambda: a.request("bob", BOB))
     sets = a._mqtt.sets()
-    assert {n for n, _ in sets} == {DINING} and [len(p) for _, p in sets] == [8, 8, 3]
+    assert {n for n, _ in sets} == {DINING} and [len(p) for _, p in sets] == [8, 5]
     assert DARK | merged(sets) == dark_with(7, 42, 100)
     assert a.notifications["0x4"] == Notifications()
 
@@ -856,30 +859,34 @@ def test_the_ticker_advances_steps_on_its_own(make_app, monkeypatch):
 
 # One LED with the load off.
 
-def test_one_led_mode_goes_to_every_switch_by_group_once(make_app):
+def test_one_led_off_goes_to_every_switch_by_group_once(make_app):
+    full_bar = {f"defaultLed{n}IntensityWhenOff": 101 for n in range(2, 8)}
     a = make_app([device(f"S{i:02}", base="zigbee2mqtt-a" if i < 3 else "zigbee2mqtt-b",
-                         ieee=f"0x{i:02}", props=DARK | {"onOffLedMode": "All"}) for i in range(6)],
+                         ieee=f"0x{i:02}", props=DARK | full_bar | {"onOffLedMode": "One"})
+                  for i in range(6)],
                  groups="desired")
     run(a, lambda: a._schedule_reconcile(0))
     for base in BASES:
-        assert a._mqtt.messages(base) == [("leds_all/set", {"onOffLedMode": "One"}),
-                                          ("leds_all/get", {"onOffLedMode": ""})]
-    assert json.load(open(a.indicator_file))["0x00"]["onOffLedMode"] == "One"
+        sets = [p for t, p in a._mqtt.messages(base) if t == "leds_all/set"]
+        assert {k: v for p in sets for k, v in p.items()} == {
+            "onOffLedMode": "All", **{k: 0 for k in full_bar}}
+        assert all(t.startswith("leds_all/") for t, _ in a._mqtt.messages(base))
     a._mqtt.clear()
     a.written.clear()
     a.sent.clear()
     run(a, lambda: a._schedule_reconcile(0))
-    assert a._mqtt.published == []  # the reported "One" matches
+    assert a._mqtt.published == []
 
 
-def test_a_single_led_shows_the_whole_bar_mode_and_release_puts_one_led_back(make_app):
+def test_a_single_led_shows_with_the_load_off_over_the_bottom_led(make_app):
     a = make_app(with_dining())
-    run(a, lambda: a.request("bob", BOB))
-    assert {n for n, p in a._mqtt.sets() if p.get("onOffLedMode") == "All"} == {DINING}
+    run(a, lambda: a._set({"state": "ON", "effect": "solid", "color": {"h": 0, "s": 100}}))
     a._mqtt.clear()
-    run(a, lambda: a.release("bob"))
-    assert a._mqtt.sets()[0][1]["onOffLedMode"] == "One"
-    assert a._zigbee.device("0x4").state.properties["onOffLedMode"] == "One"
+    run(a, lambda: a.request("bob", BOB))
+    current = a._current(a._zigbee.device("0x4"))
+    assert current["defaultLed7IntensityWhenOff"] == 100
+    assert current["defaultLed1IntensityWhenOff"] == 101
+    assert all(current[f"defaultLed{n}IntensityWhenOff"] == 0 for n in range(2, 7))
 
 
 def test_saved_string_values_load(make_app):
