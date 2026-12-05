@@ -90,8 +90,9 @@ STEP_KEYS = frozenset({"ledColorWhenOn", "ledColorWhenOff"})
 EFFECTS = ["solid"] + ANIMATIONS + list(SEQUENCES)
 # The animations that also exist as single-LED effects (Zigbee2MQTT individual_led_effect).
 LED_ANIMATIONS = ["pulse", "chase", "aurora", "fast_blink", "slow_blink"]
-# onOffLedMode: with "One", a switch whose load is off lights only one LED of the bar.
-ONE_LED, ALL_LEDS = "One", "All"
+# onOffLedMode "One" also shrinks the bar to one LED while the load is on, so keep it on "All"
+# and turn LEDs 2-7 off for the load-off state one by one instead.
+ALL_LEDS = "All"
 REQUEST_FIELDS = {"rooms", "switches", "led", "effect", "color", "level", "priority", "expires_s"}
 
 _instance: "LedsApp | None" = None
@@ -200,13 +201,14 @@ def indicator(look: Look, elapsed: float = 0.0) -> dict[str, Value]:
     params: dict[str, Value] = {
         "ledColorWhenOn": color, "ledColorWhenOff": color,
         "ledIntensityWhenOn": on, "ledIntensityWhenOff": off,
-        "onOffLedMode": ONE_LED,
+        "onOffLedMode": ALL_LEDS,
     }
     for n in range(1, LEDS_PER_BAR + 1):
         params[f"defaultLed{n}ColorWhenOn"] = SYNC_COLOR
         params[f"defaultLed{n}ColorWhenOff"] = SYNC_COLOR
         params[f"defaultLed{n}IntensityWhenOn"] = SYNC_INTENSITY
-        params[f"defaultLed{n}IntensityWhenOff"] = SYNC_INTENSITY
+        # With the load off only the bottom LED shows; with it on, the whole bar.
+        params[f"defaultLed{n}IntensityWhenOff"] = SYNC_INTENSITY if n == 1 else 0
     return params
 
 
@@ -222,9 +224,6 @@ def switch_indicator(look: SwitchLook, elapsed: float = 0.0) -> dict[str, Value]
     load is on or off."""
     params = indicator(look.bar, elapsed)
     lit = {n for n, _ in look.leds}
-    if lit:
-        # With one LED, a switch whose load is off would hide the single LEDs.
-        params["onOffLedMode"] = ALL_LEDS
     for state in ("On", "Off") if lit else ():
         # A bar intensity of 0 turns off every LED, single ones too. Keep the bar at 1 and
         # turn the other LEDs off one by one instead.
