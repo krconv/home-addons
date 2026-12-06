@@ -2,7 +2,7 @@ import asyncio
 import datetime
 import logging
 
-from src import lights_app, zigbee
+from src import lights_app, zigbee, zigbee_watchdog
 from src.lights_app import LightCircuit, LightCircuitHealth, LightDevice, SwitchDevice
 
 BULB, GONE, SWITCH = "aa:00", "bb:00", "cc:00"
@@ -78,3 +78,29 @@ def test_a_missing_bedroom_light_waits_for_quiet_hours_to_end():
     a, circuit = app("main_bedroom")
     assert asyncio.run(a._heal_circuit_if_needed(circuit, NIGHT)) is False
     assert a.resets == []
+
+
+def test_a_degraded_network_is_not_repaired(monkeypatch):
+    a, circuit = app()
+    monkeypatch.setattr(zigbee_watchdog, "degraded", lambda base: base == "zigbee2mqtt-a")
+    assert asyncio.run(a._heal_circuit_if_needed(circuit, NOON)) is False
+    assert a.resets == []
+
+
+def test_health_checks_skip_a_degraded_network(monkeypatch):
+    a, circuit = app()
+    other = LightCircuit(id="porch", group_id="b1", lights=[LightDevice(ieee=GONE)],
+                         switches=[SwitchDevice(ieee=SWITCH, type="hardwired")])
+    a._config = lights_app.LightsConfig(circuits=[circuit, other], schedule=[])
+    a._healing_circuits, a._sync_tasks = set(), {}
+    checked = []
+
+    async def heal(c, now):
+        checked.append(c.id)
+        return False
+
+    a._heal_circuit_if_needed = heal
+    a._calculate_circuit_lighting = lambda c, now: (100, 3000)
+    monkeypatch.setattr(zigbee_watchdog, "degraded", lambda base: base == "zigbee2mqtt-a")
+    asyncio.run(a._run_healthchecks(NOON))
+    assert checked == ["porch"]

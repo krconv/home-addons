@@ -5,8 +5,9 @@ import logging
 import pytest
 
 from src import zigbee, zigbee_watchdog
-from src.zigbee_watchdog import (ERRORS_TO_SUSPECT, MAX_HEALS_PER_HOUR, OFFLINE_HEAL_S, SETTLE_S,
-                                 Health, ZigbeeWatchdogApp, default_networks,
+from src.zigbee_watchdog import (DEVICE_FAILURE_WINDOW_S, DEVICES_FAILING_TO_DEGRADE,
+                                 ERRORS_TO_SUSPECT, MAX_HEALS_PER_HOUR, OFFLINE_HEAL_S, SETTLE_S,
+                                 Health, ZigbeeWatchdogApp, default_networks, failed_device,
                                  is_coordinator_timeout)
 
 SRSP = ("Publish 'set' 'ledColorWhenOn' to 'leds_all' failed: 'Error: Write 19 manuSpecificInovelli(...) "
@@ -203,3 +204,34 @@ def test_health_ignores_errors_while_healing():
     h.healing = True
     h.error(0)
     assert not h.errors
+
+
+def overflow(name):
+    return (f"Publish 'get' 'state' to '{name}' failed: 'Error: Read 1 genOnOff([\"onOff\"]) failed "
+            "(Data request failed with error: 'MAC_TRANSACTION_OVERFLOW' (0xf1))'")
+
+
+def test_failed_device_names_the_target():
+    assert failed_device(overflow("Nook Switch")) == "Nook Switch"
+    assert failed_device("Failed to read state of 'Hallway Switch C' after reconnect "
+                         "(ZCL command 0x1/1 genOnOff.read failed (Timeout after 10000ms))") == "Hallway Switch C"
+    assert failed_device(NO_ROUTE) == "Light"
+    assert failed_device("Entity 'West Bathroom Ceiling Light B' is unknown") is None
+
+
+def test_many_unreachable_devices_degrade_without_healing(app):
+    run(app.initialize())
+    for i in range(DEVICES_FAILING_TO_DEGRADE - 1):
+        log(app, "zigbee2mqtt-a", overflow(f"Switch {i}"))
+        log(app, "zigbee2mqtt-a", overflow(f"Switch {i}"))
+    assert not zigbee_watchdog.degraded("zigbee2mqtt-a")
+
+    log(app, "zigbee2mqtt-a", overflow("One more"))
+    assert zigbee_watchdog.degraded("zigbee2mqtt-a")
+    assert not zigbee_watchdog.degraded("zigbee2mqtt-b")
+    run(app.check(app.networks[0]))
+    assert app.calls == []
+    assert app.fake_mqtt.published[-1][1]["status"] == "devices unreachable"
+
+    app.clock.t += DEVICE_FAILURE_WINDOW_S + 1
+    assert not zigbee_watchdog.degraded("zigbee2mqtt-a")

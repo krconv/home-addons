@@ -132,9 +132,10 @@ For each network in `zigbee_base_topics` the app:
 - counts coordinator timeouts in Zigbee2MQTT's error log (`<base>/bridge/logging`); 5 in 2 minutes makes it suspect the coordinator;
 - probes up to 3 Inovelli switches on that network directly. Any answer means the network is busy, not dead, and nothing happens;
 - otherwise resets the coordinator's Zigbee chip (`switch.zigbee_coordinator_<x>_zigbee_restart`), restarts the `2d7b3298_<base>` Zigbee2MQTT add-on, waits for the bridge, and ignores errors for 5 minutes while it settles;
-- also restarts a bridge that has been offline for 3 minutes.
+- also restarts a bridge that has been offline for 3 minutes;
+- marks the network degraded, without restarting it, while 6 or more different devices have failed to receive a message in the last 10 minutes (`MAC_TRANSACTION_OVERFLOW`, `NWK_NO_ROUTE`, timeouts). That many at once means the network is in trouble, not the devices.
 
-It restarts a network at most 3 times an hour; past that it stops and notifies Kodey's phone, since a restart loop means a cause a restart can't fix. Each restart is notified too. Each network gets a `Zigbee Network <X>` problem sensor with the recent timeout count and restarts. While a network is unhealthy or settling, the LEDs app holds its writes to that network.
+It restarts a network at most 3 times an hour; past that it stops and notifies Kodey's phone, since a restart loop means a cause a restart can't fix. Each restart is notified too. Each network gets a `Zigbee Network <X>` problem sensor with the recent timeout count, failing device count and restarts. While a network is unhealthy, degraded or settling, the LEDs app holds its writes to that network, and the lights app skips its health checks and circuit power-cycles there.
 
 ```yaml
 apps:
