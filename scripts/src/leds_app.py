@@ -83,7 +83,7 @@ ANIMATIONS = [
 # Timed sequences: (seconds per step, the indicator color of each step). Every switch shows the
 # same step at once; only the bar's color changes between steps.
 SEQUENCES = {
-    "christmas": (2.0, (RED, GREEN)),
+    "christmas": (10.0, (RED, GREEN)),
 }
 # The indicator keys a sequence step changes.
 STEP_KEYS = frozenset({"ledColorWhenOn", "ledColorWhenOff"})
