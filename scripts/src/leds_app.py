@@ -39,7 +39,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
-from . import mqtt, zigbee
+from . import mqtt, zigbee, zigbee_watchdog
 
 TOPIC = "scripts/leds"
 DISCOVERY_TOPIC = "homeassistant/light/scripts_led_bars/config"
@@ -619,6 +619,12 @@ class LedsApp:
         counts = {"group": 0, "unicast": 0, "other": 0}
         try:
             queues = self._plan(switches, now)
+            # A network the watchdog reports as struggling gets nothing; the next reconcile or
+            # the resync sends what it missed.
+            held = [base for base in queues if zigbee_watchdog.degraded(base)]
+            if held:
+                self.logger.info(f"Holding LED writes to {', '.join(held)} while the network recovers")
+                queues = {base: q for base, q in queues.items() if base not in held}
             await asyncio.gather(*(self._drain(q, changed, counts) for q in queues.values()))
         finally:
             # A sequence step changes every bar every few seconds; keep that out of the log and

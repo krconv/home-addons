@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from . import lights_app, mqtt
 
-BACKGROUND_APPS = {"hvac", "hvac_controller", "leds"}
+BACKGROUND_APPS = {"hvac", "hvac_controller", "leds", "zigbee_watchdog"}
 
 class AppManager:
     """Main application manager for the Scripts add-on."""
@@ -117,6 +117,16 @@ class AppManager:
             from .leds_app import LedsApp
 
             app = LedsApp(
+                logger=logging.getLogger(f"scripts.{app_name}"),
+                addon_config=self.addon_config,
+                app_config=app_config,
+            )
+            await app.initialize()
+            return app
+        elif app_name == "zigbee_watchdog":
+            from .zigbee_watchdog import ZigbeeWatchdogApp
+
+            app = ZigbeeWatchdogApp(
                 logger=logging.getLogger(f"scripts.{app_name}"),
                 addon_config=self.addon_config,
                 app_config=app_config,
