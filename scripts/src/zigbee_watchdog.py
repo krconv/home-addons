@@ -19,13 +19,17 @@ Per network the app:
 Heals are capped per hour; past the cap the app stops and tells Kodey's phone instead, since a
 restart loop hides a cause a restart can't fix. Each network gets a "Zigbee Network <X>"
 problem sensor in Home Assistant. While a network is unhealthy or settling, `degraded(base)` is
-true, and the LED app holds that network's writes so it doesn't pile onto a struggling radio.
+true, and the LED and lights apps hold that network's writes and repairs so they don't pile onto
+a struggling radio. Besides coordinator timeouts, a network is degraded while many different
+devices fail to receive messages at once: that is the network, not the devices, and restarting
+won't help, so it only holds traffic.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -39,8 +43,17 @@ COORDINATOR_TIMEOUTS = (
     "AREQ - AF - dataConfirm after",
     "znp has not been initialized",
 )
+# Errors that mean a message never reached a device.
+DELIVERY_FAILURES = (
+    "MAC_TRANSACTION_OVERFLOW", "MAC_TRANSACTION_EXPIRED", "MAC_NO_ACK", "MAC_CHANNEL_ACCESS_FAILURE",
+    "NWK_NO_ROUTE", "BUFFER_FULL", "'TIMEOUT'", "Timeout after",
+)
+# Names the device in "Publish 'get' 'state' to 'X' failed", "Failed to read state of 'X'", etc.
+FAILED_DEVICE = re.compile(r"(?: to| of| configure) '([^']+)'")
 ERROR_WINDOW_S = 120
 ERRORS_TO_SUSPECT = 5
+DEVICE_FAILURE_WINDOW_S = 600
+DEVICES_FAILING_TO_DEGRADE = 6
 OFFLINE_HEAL_S = 180
 PROBE_DEVICES = 3
 PROBE_TIMEOUT_S = 30
@@ -66,6 +79,14 @@ def degraded(base_topic: str) -> bool:
 
 def is_coordinator_timeout(message: str) -> bool:
     return any(p in message for p in COORDINATOR_TIMEOUTS)
+
+
+def failed_device(message: str) -> Optional[str]:
+    """The device a delivery failure was for, or None if the message isn't one."""
+    if not any(p in message for p in DELIVERY_FAILURES):
+        return None
+    m = FAILED_DEVICE.search(message)
+    return m.group(1) if m else None
 
 
 @dataclass
@@ -97,6 +118,7 @@ class Health:
     """One network's state; the decisions are pure so tests can drive them with a fake clock."""
 
     errors: deque = field(default_factory=deque)
+    failing: dict = field(default_factory=dict)  # device name -> last delivery failure
     heals: deque = field(default_factory=deque)
     bridge_online: bool = True
     offline_since: Optional[float] = None
@@ -111,6 +133,13 @@ class Health:
             return
         self.errors.append(now)
         self._trim(now)
+
+    def device_failed(self, name: str, now: float) -> None:
+        self.failing[name] = now
+
+    def failing_devices(self, now: float) -> int:
+        self.failing = {d: t for d, t in self.failing.items() if t >= now - DEVICE_FAILURE_WINDOW_S}
+        return len(self.failing)
 
     def bridge_state(self, online: bool, now: float) -> None:
         self.bridge_online = online
@@ -134,8 +163,12 @@ class Health:
         self._trim(now)
         return len(self.heals) < MAX_HEALS_PER_HOUR
 
+    def struggling(self, now: float) -> bool:
+        return self.failing_devices(now) >= DEVICES_FAILING_TO_DEGRADE
+
     def degraded(self, now: float) -> bool:
-        return self.healing or now < self.settling_until or len(self.errors) >= ERRORS_TO_SUSPECT
+        return (self.healing or now < self.settling_until or len(self.errors) >= ERRORS_TO_SUSPECT
+                or self.struggling(now))
 
     def healed(self, now: float, reason: str) -> None:
         self.heals.append(now)
@@ -193,8 +226,13 @@ class ZigbeeWatchdogApp:
                 entry = json.loads(payload)
             except (TypeError, ValueError):
                 return
-            if entry.get("level") == "error" and is_coordinator_timeout(str(entry.get("message", ""))):
+            if entry.get("level") != "error":
+                return
+            message = str(entry.get("message", ""))
+            if is_coordinator_timeout(message):
                 self.health[n.base_topic].error(self._clock())
+            elif device := failed_device(message):
+                self.health[n.base_topic].device_failed(device, self._clock())
         return callback
 
     def _on_bridge_state(self, n: Network):
@@ -314,12 +352,15 @@ class ZigbeeWatchdogApp:
         h, now = self.health[n.base_topic], self._clock()
         h._trim(now)
         self._mqtt.publish(self._state_topic(n), {
-            "problem": h.healing or h.gave_up or not h.bridge_online or len(h.errors) >= ERRORS_TO_SUSPECT,
+            "problem": (h.healing or h.gave_up or not h.bridge_online or len(h.errors) >= ERRORS_TO_SUSPECT
+                        or h.struggling(now)),
             "status": ("healing" if h.healing else "gave up" if h.gave_up else
                        "offline" if not h.bridge_online else
                        "settling" if now < h.settling_until else
-                       "suspect" if len(h.errors) >= ERRORS_TO_SUSPECT else "ok"),
+                       "suspect" if len(h.errors) >= ERRORS_TO_SUSPECT else
+                       "devices unreachable" if h.struggling(now) else "ok"),
             "coordinator_timeouts_2m": len(h.errors),
+            "devices_failing_10m": h.failing_devices(now),
             "restarts_last_hour": len(h.heals),
             "last_restart_reason": h.last_reason or None,
             "last_restart_minutes_ago": None if h.last_heal is None else round((now - h.last_heal) / 60),

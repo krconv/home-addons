@@ -10,7 +10,7 @@ import typing
 import pydantic
 import yaml
 
-from . import mqtt, zigbee
+from . import mqtt, zigbee, zigbee_watchdog
 
 
 class LightDevice(pydantic.BaseModel):
@@ -486,6 +486,12 @@ class LightsApp:
                 for circuit in self._config.circuits
             ]
             for (brightness, temperature), circuit in calculated_lighting:
+                if zigbee_watchdog.degraded(self._base_topic(circuit)):
+                    self.logger.info(
+                        f"Skipping health check for {circuit.friendly_name}: "
+                        f"{self._base_topic(circuit)} is degraded"
+                    )
+                    continue
                 # Block switch-state reconciles and scheduled lighting updates
                 # while a circuit is being checked/healed: the heal path
                 # power-cycles switches, which would otherwise look like
@@ -658,6 +664,14 @@ class LightsApp:
     ) -> bool:
         health = await self._get_circuit_health(circuit)
         if health.is_healthy:
+            return False
+        # The check's own failed reads can be what shows the whole network is in trouble; a
+        # power-cycle can't fix that and adds traffic to a network that is already struggling.
+        if zigbee_watchdog.degraded(self._base_topic(circuit)):
+            self.logger.warning(
+                f"Circuit {circuit.friendly_name} looks unhealthy, but "
+                f"{self._base_topic(circuit)} is degraded; not repairing it now"
+            )
             return False
 
         lights = self._zigbee.get_devices_by_ieee(
@@ -874,6 +888,9 @@ class LightsApp:
 
         return True
 
+    def _base_topic(self, circuit: LightCircuit) -> str:
+        return f"zigbee2mqtt-{circuit.group_id[0]}"
+
     async def _get_circuit_health(self, circuit: LightCircuit) -> LightCircuitHealth:
         devices = self._zigbee.get_devices_by_ieee(
             [
@@ -883,7 +900,7 @@ class LightsApp:
             ]
         )
 
-        base_topic = f"zigbee2mqtt-{circuit.group_id[0]}"
+        base_topic = self._base_topic(circuit)
         group = self._zigbee.get_group_by_id(circuit.group_id)
         for device in devices:
             if device.base_topic != base_topic:
