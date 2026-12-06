@@ -1,5 +1,5 @@
 name: "Scripts"
-version: "2026.12.05d"
+version: "2026.12.05e"
 slug: "scripts"
 description: "General-purpose Python automation platform for Home Assistant integrations"
 arch:
@@ -22,6 +22,8 @@ options:
     - name: "leds"
       enabled: true
     - name: "hvac_controller"
+      enabled: true
+    - name: "zigbee_watchdog"
       enabled: true
   hvac:
     dry_run: true

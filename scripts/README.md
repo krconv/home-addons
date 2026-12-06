@@ -124,6 +124,24 @@ apps:
     enabled: true
 ```
 
+### Zigbee Watchdog App
+Brings a Zigbee network back when its coordinator stops answering. A wedged coordinator leaves Zigbee2MQTT running and its bridge "online" while every command times out (`SRSP - AF - dataRequest after 6000ms`), so Home Assistant never notices on its own.
+
+For each network in `zigbee_base_topics` the app:
+
+- counts coordinator timeouts in Zigbee2MQTT's error log (`<base>/bridge/logging`); 5 in 2 minutes makes it suspect the coordinator;
+- probes up to 3 Inovelli switches on that network directly. Any answer means the network is busy, not dead, and nothing happens;
+- otherwise resets the coordinator's Zigbee chip (`switch.zigbee_coordinator_<x>_zigbee_restart`), restarts the `2d7b3298_<base>` Zigbee2MQTT add-on, waits for the bridge, and ignores errors for 5 minutes while it settles;
+- also restarts a bridge that has been offline for 3 minutes.
+
+It restarts a network at most 3 times an hour; past that it stops and notifies Kodey's phone, since a restart loop means a cause a restart can't fix. Each restart is notified too. Each network gets a `Zigbee Network <X>` problem sensor with the recent timeout count and restarts. While a network is unhealthy or settling, the LEDs app holds its writes to that network.
+
+```yaml
+apps:
+  - name: zigbee_watchdog
+    enabled: true
+```
+
 ## Installation
 
 1. Add this repository to your Home Assistant add-on store
