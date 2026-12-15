@@ -1,0 +1,27 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+case "$(bashio::config 'log_level')" in
+  debug) level=debug ;;
+  warning) level=warn ;;
+  error) level=error ;;
+  *) level=info ;;
+esac
+sed -i "s/^LogLevel .*/LogLevel ${level}/" /etc/cups/cupsd.conf
+
+# Phones pick the paper from media-ready, which CUPS takes from ReadyPaperSizes.
+# Left unset it defaults to A4 and A5 here, so iPhones send A4 jobs to a Letter tray.
+paper=$(bashio::config 'paper_size')
+sed -i "s/^ReadyPaperSizes .*/ReadyPaperSizes ${paper}/" /etc/cups/cupsd.conf
+
+# The queue (with its UUID) and the TLS certificate live in /data, so an update
+# doesn't make iPhones see a different printer and warn about it.
+mkdir -p /data/cups/ppd /data/cups/ssl
+cp /etc/cups/cupsd.conf /etc/cups/cups-files.conf /data/cups/
+echo "ServerRoot /data/cups" >> /data/cups/cups-files.conf
+chown -R root:lp /data/cups
+chmod 0750 /data/cups/ssl
+
+until [ -S /run/avahi-daemon/socket ]; do sleep 0.2; done
+
+mkdir -p /run/cups
+exec cupsd -f -c /data/cups/cupsd.conf -s /data/cups/cups-files.conf

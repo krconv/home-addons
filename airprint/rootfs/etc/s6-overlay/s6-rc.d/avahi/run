@@ -1,0 +1,40 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+# Publishes on the LAN interface only: the hassio and docker bridges would
+# otherwise advertise 172.30.x addresses that phones cannot reach.
+interface=$(bashio::config 'interface')
+if bashio::var.is_empty "${interface}"; then
+  interface=$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+fi
+bashio::log.info "Publishing over mDNS on ${interface}"
+
+until [ -S /run/dbus/system_bus_socket ]; do sleep 0.2; done
+
+cat > /etc/avahi/avahi-daemon.conf <<EOF
+[server]
+host-name=airprint
+use-ipv4=yes
+use-ipv6=yes
+allow-interfaces=${interface}
+enable-dbus=yes
+disallow-other-stacks=no
+ratelimit-interval-usec=1000000
+ratelimit-burst=1000
+
+[wide-area]
+enable-wide-area=no
+
+[publish]
+publish-hinfo=no
+publish-workstation=no
+publish-aaaa-on-ipv4=no
+publish-a-on-ipv6=no
+
+[reflector]
+enable-reflector=no
+
+[rlimits]
+EOF
+
+rm -f /run/avahi-daemon/pid
+exec avahi-daemon --no-chroot --no-drop-root --no-rlimits
