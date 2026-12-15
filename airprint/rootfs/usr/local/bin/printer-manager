@@ -384,6 +384,12 @@ def main() -> None:
                 save_state(host, mac)
                 set_device(cfg, host)
                 status = None
+            if found and found.host == host:
+                found_mac = mac_address(host)
+                if found_mac and found_mac != mac:
+                    mac = found_mac
+                    save_state(host, mac)
+                    log.info("Printer at %s has MAC address %s", host, mac)
 
         if host and answers(host, cfg.printer_model):
             misses = 0
@@ -392,6 +398,7 @@ def main() -> None:
             if seen and seen != mac:
                 mac = seen
                 save_state(host, mac)
+                log.info("Printer at %s has MAC address %s", host, mac)
         elif host and mac and mac_address(host) == mac:
             misses = 0
             current = Status.ASLEEP
