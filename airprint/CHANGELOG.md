@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- Take the printer's MAC address from its first ARP answer when none is saved yet, so a sleeping printer shows as asleep.
+
 ## 1.0.1
 
 - Record the printer's MAC address when discovery finds it, so a sleeping printer shows as asleep rather than offline after a fresh install.

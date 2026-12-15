@@ -399,7 +399,13 @@ def main() -> None:
                 mac = seen
                 save_state(host, mac)
                 log.info("Printer at %s has MAC address %s", host, mac)
-        elif host and mac and mac_address(host) == mac:
+        elif host and (seen := mac_address(host)) and seen == (mac or seen):
+            # The host was confirmed by model name when it was saved; a sleeping Canon
+            # answers only ARP, so the first MAC seen there is taken as the printer's.
+            if not mac:
+                mac = seen
+                save_state(host, mac)
+                log.info("Printer at %s has MAC address %s", host, mac)
             misses = 0
             current = Status.ASLEEP
         else:
