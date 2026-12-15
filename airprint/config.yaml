@@ -1,0 +1,42 @@
+name: "Home Printer"
+description: "Share a Canon UFRII network printer, and its scanner, with iPhones, iPads and Macs over AirPrint and AirScan"
+version: "1.0.0"
+slug: "airprint"
+url: "https://github.com/krconv/home-addons/tree/main/airprint"
+init: false
+startup: services
+arch:
+  - aarch64
+  - amd64
+host_network: true
+host_dbus: false
+ports:
+  631/tcp: 631
+  8090/tcp: 8090
+ports_description:
+  631/tcp: "IPP printing and the CUPS web interface (default 631)"
+  8090/tcp: "AirScan scanning (default 8090)"
+webui: "http://[HOST]:[PORT:631]/"
+watchdog: "tcp://[HOST]:[PORT:631]"
+options:
+  printer_host: ""
+  printer_model: "MF8000|MF80[0-9]0C"
+  ppd: "CNRCUPSMF8000CZK.ppd"
+  queue_name: "Home_Printer"
+  display_name: "Home Printer"
+  location: ""
+  paper_size: "Letter"
+  scanner: true
+  interface: ""
+  log_level: "info"
+schema:
+  printer_host: "str?"
+  printer_model: "str"
+  ppd: "str"
+  queue_name: "match(^[A-Za-z0-9_-]+$)"
+  display_name: "str"
+  location: "str?"
+  paper_size: "list(Letter|Legal|A4|A5|B5|Executive|Statement)"
+  scanner: "bool"
+  interface: "str?"
+  log_level: "list(debug|info|warning|error)"

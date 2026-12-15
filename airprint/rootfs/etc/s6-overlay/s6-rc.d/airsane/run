@@ -1,0 +1,30 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+if bashio::config.false 'scanner'; then
+  bashio::log.info "Scanning is turned off"
+  exec sleep infinity
+fi
+
+until [ -S /run/avahi-daemon/socket ]; do sleep 0.2; done
+
+debug=false
+if [ "$(bashio::config 'log_level')" = "debug" ]; then
+  debug=true
+  export SANE_DEBUG_PIXMA=3 SANE_DEBUG_BJNP=4
+fi
+
+# printer-manager writes the printer's address into pixma.conf and restarts
+# this service whenever it changes, so the scanner list stays current.
+exec airsaned \
+  --listen-port=8090 \
+  --hotplug=false \
+  --network-hotplug=false \
+  --mdns-announce=true \
+  --web-interface=true \
+  --reset-option=false \
+  --random-paths=false \
+  --compatible-path=true \
+  --options-file=/etc/airsane/options.conf \
+  --ignore-list=/etc/airsane/ignore.conf \
+  --access-file=/etc/airsane/access.conf \
+  --debug="${debug}"

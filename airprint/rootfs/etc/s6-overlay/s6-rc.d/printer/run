@@ -1,0 +1,4 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+until [ -S /run/cups/cups.sock ]; do sleep 0.2; done
+exec python3 -u /usr/local/bin/printer-manager

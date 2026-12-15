@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Keeps the shared CUPS queue pointed at the printer and in step with whether it answers.
+
+The queue always exists, so phones can see the printer and queue jobs even while it
+is switched off. While the printer does not answer, the queue is disabled with a
+message saying why; jobs wait and print once it is back.
+"""
+
+import json
+import logging
+import re
+import socket
+import subprocess
+import time
+from enum import Enum
+from dataclasses import dataclass
+from pathlib import Path
+
+OPTIONS_FILE = Path("/data/options.json")
+STATE_FILE = Path("/data/state.json")
+PPD_DIR = Path("/usr/share/cups/model")
+PATCHED_PPD = Path("/run/airprint/printer.ppd")
+PIXMA_CONF = Path("/etc/sane.d/pixma.conf")
+AIRSANE_OPTIONS = Path("/etc/airsane/options.conf")
+AIRSANE_SERVICE = "/run/service/airsane"
+STATE_TEST = Path("/etc/cups/set-printer-state.test")
+
+CHECK_INTERVAL = 30
+OFFLINE_AFTER_MISSES = 2
+REDISCOVER_EVERY_MISSES = 10
+PRINTER_TYPES = {"_printer._tcp", "_pdl-datastream._tcp", "_ipp._tcp", "_ipps._tcp", "_scanner._tcp", "_uscan._tcp"}
+PLACEHOLDER_URI = "socket://printer-not-found.invalid:9100"
+
+# Lets the iOS and macOS "Black & White" switch and draft quality reach Canon's own
+# options, which CUPS does not map by itself.
+CANON_PRESETS = """
+*APPrinterPreset Color/Color: "
+  *CNColorMode color
+  *CNDraftMode False
+  com.apple.print.preset.graphicsType General
+  com.apple.print.preset.quality mid
+  com.apple.print.preset.media-front-coating autodetect
+  com.apple.print.preset.output-mode color"
+*End
+*APPrinterPreset Gray/Black and White: "
+  *CNColorMode mono
+  *CNDraftMode False
+  com.apple.print.preset.graphicsType General
+  com.apple.print.preset.quality mid
+  com.apple.print.preset.media-front-coating autodetect
+  com.apple.print.preset.output-mode monochrome"
+*End
+*APPrinterPreset Color_Draft/Color Toner Save: "
+  *CNColorMode color
+  *CNDraftMode True
+  com.apple.print.preset.graphicsType General
+  com.apple.print.preset.quality low
+  com.apple.print.preset.media-front-coating autodetect
+  com.apple.print.preset.output-mode color"
+*End
+*APPrinterPreset Gray_Draft/Black and White Toner Save: "
+  *CNColorMode mono
+  *CNDraftMode True
+  com.apple.print.preset.graphicsType General
+  com.apple.print.preset.quality low
+  com.apple.print.preset.media-front-coating autodetect
+  com.apple.print.preset.output-mode monochrome"
+*End
+"""
+
+log = logging.getLogger("printer")
+
+
+@dataclass(frozen=True)
+class Config:
+    printer_host: str
+    printer_model: re.Pattern
+    ppd: str
+    queue: str
+    display_name: str
+    location: str
+    paper_size: str
+    scanner: bool
+    log_level: str
+
+    @classmethod
+    def load(cls) -> "Config":
+        raw = json.loads(OPTIONS_FILE.read_text())
+        return cls(
+            printer_host=(raw.get("printer_host") or "").strip(),
+            printer_model=re.compile(raw["printer_model"], re.IGNORECASE),
+            ppd=raw["ppd"],
+            queue=raw["queue_name"],
+            display_name=raw["display_name"],
+            location=raw.get("location") or "",
+            paper_size=raw["paper_size"],
+            scanner=raw["scanner"],
+            log_level=raw["log_level"],
+        )
+
+
+@dataclass(frozen=True)
+class Found:
+    host: str
+    model: str
+    via: str
+
+
+def run(*args: str, check: bool = True, timeout: float = 30) -> str:
+    result = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout)
+    if check and result.returncode != 0:
+        raise RuntimeError(f"{args[0]} failed ({result.returncode}): {result.stderr.strip()}")
+    return result.stdout
+
+
+def discover(model: re.Pattern, report: bool = False) -> Found | None:
+    """Finds the printer, never this add-on's own queue, which CUPS advertises under the same model name.
+
+    With report set and no match, logs every printer service and SNMP device seen, so a printer
+    that advertises under an unexpected name can be matched by changing printer_model.
+    """
+    own = set(run("hostname", "-I", check=False).split())
+    services = browse_mdns(own)
+    devices = browse_snmp(own)
+    for service in services:
+        if model.search(f"{service.name} {service.txt}"):
+            return Found(host=service.host, model=service.name, via=f"mDNS {service.type}")
+    for device in devices:
+        if model.search(device.text):
+            return Found(host=device.host, model=device.model, via="SNMP")
+    if report:
+        seen = sorted({f"{s.name} ({s.type}) at {s.host}" for s in services if s.type in PRINTER_TYPES}
+                      | {f"{d.model} (SNMP) at {d.host}" for d in devices})
+        log.info("Nothing matched %r. Seen on the network: %s",
+                 model.pattern, "; ".join(seen) if seen else "nothing")
+    return None
+
+
+@dataclass(frozen=True)
+class Service:
+    name: str
+    type: str
+    host: str
+    txt: str
+
+
+@dataclass(frozen=True)
+class Device:
+    host: str
+    model: str
+    text: str
+
+
+def browse_mdns(own: set[str]) -> list[Service]:
+    try:
+        out = run("avahi-browse", "--all", "--resolve", "--terminate", "--parsable", "--no-db-lookup",
+                  check=False, timeout=20)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+    services = []
+    for line in out.splitlines():
+        fields = line.split(";")
+        if len(fields) < 10 or fields[0] != "=" or fields[2] != "IPv4" or fields[7] in own:
+            continue
+        name = re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1))), fields[3])
+        services.append(Service(name=name, type=fields[4], host=fields[7], txt=fields[9]))
+    return services
+
+
+def browse_snmp(own: set[str]) -> list[Device]:
+    try:
+        out = run("/usr/lib/cups/backend/snmp", check=False, timeout=30)
+    except subprocess.TimeoutExpired:
+        return []
+    devices = []
+    for line in out.splitlines():
+        match = re.match(r'network \S+://([^/:\s]+)\S* "([^"]*)" "[^"]*" "([^"]*)"', line)
+        if match and match.group(1) not in own:
+            devices.append(Device(host=match.group(1), model=match.group(2),
+                                  text=f"{match.group(2)} {match.group(3)}"))
+    return devices
+
+
+def answers(host: str, model: re.Pattern) -> bool:
+    """True when the printer at host is up and is still the printer we want.
+
+    SNMP comes first: Canon keeps answering it in sleep mode, when the LPD and web ports
+    close, and its model name proves a DHCP change hasn't handed the address to another
+    device. Printers with SNMP off fall back to the LPD and web ports. Port 9100 is never
+    probed, since the printer would take the probe as the start of a job.
+    """
+    answers_snmp = [snmp_get(host, oid) for oid in (SYS_DESCR, HR_DEVICE_DESCR)]
+    description = " ".join(a for a in answers_snmp if a)
+    if any(a is not None for a in answers_snmp):
+        if model.search(description):
+            return True
+        log.debug("SNMP at %s answers as %r, not %r", host, description, model.pattern)
+        return False
+    for port in (515, 80, 443):
+        try:
+            with socket.create_connection((host, port), timeout=2):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+SYS_DESCR = "1.3.6.1.2.1.1.1.0"
+HR_DEVICE_DESCR = "1.3.6.1.2.1.25.3.2.1.3.1"
+
+
+def snmp_get(host: str, oid: str, community: str = "public", timeout: float = 2) -> str | None:
+    """SNMPv1 GET of one string value: "" when the agent answers without it, None when nothing answers.
+
+    One OID per request, because SNMPv1 fails the whole request when any OID is missing.
+    """
+
+    def tlv(tag: int, body: bytes) -> bytes:
+        size = len(body)
+        length = bytes([size]) if size < 128 else bytes([0x81, size]) if size < 256 else bytes([0x82]) + size.to_bytes(2, "big")
+        return bytes([tag]) + length + body
+
+    def encode_oid(oid: str) -> bytes:
+        parts = [int(p) for p in oid.split(".")]
+        out = bytearray([40 * parts[0] + parts[1]])
+        for part in parts[2:]:
+            chunk = [part & 0x7F]
+            part >>= 7
+            while part:
+                chunk.insert(0, 0x80 | (part & 0x7F))
+                part >>= 7
+            out += bytes(chunk)
+        return bytes(out)
+
+    varbinds = tlv(0x30, tlv(0x06, encode_oid(oid)) + b"\x05\x00")
+    pdu = tlv(0xA0, tlv(0x02, b"\x01") + tlv(0x02, b"\x00") + tlv(0x02, b"\x00") + tlv(0x30, varbinds))
+    request = tlv(0x30, tlv(0x02, b"\x00") + tlv(0x04, community.encode()) + pdu)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        try:
+            sock.sendto(request, (host, 161))
+            response = sock.recv(4096)
+        except OSError:
+            return None
+
+    marker = tlv(0x06, encode_oid(oid))
+    at = response.find(marker)
+    if at < 0 or response[at + len(marker):at + len(marker) + 1] != b"\x04":
+        return ""
+    at += len(marker)
+    size, at = response[at + 1], at + 2
+    if size & 0x80:
+        count = size & 0x7F
+        size, at = int.from_bytes(response[at:at + count], "big"), at + count
+    return response[at:at + size].decode("utf-8", "replace").strip()
+
+
+def device_uri(host: str | None) -> str:
+    return f"socket://{host}:9100" if host else PLACEHOLDER_URI
+
+
+def prepare_ppd(name: str) -> Path:
+    text = (PPD_DIR / name).read_text(encoding="latin-1")
+    if "*OpenUI *CNColorMode" in text and "*APPrinterPreset" not in text:
+        text += CANON_PRESETS
+    PATCHED_PPD.parent.mkdir(parents=True, exist_ok=True)
+    PATCHED_PPD.write_text(text, encoding="latin-1")
+    return PATCHED_PPD
+
+
+def configure_queue(cfg: Config, host: str | None) -> None:
+    run("lpadmin", "-p", cfg.queue,
+        "-v", device_uri(host),
+        "-P", str(prepare_ppd(cfg.ppd)),
+        "-D", cfg.display_name,
+        "-L", cfg.location,
+        "-o", f"PageSize={cfg.paper_size}",
+        "-o", f"PageRegion={cfg.paper_size}",
+        "-o", "printer-is-shared=true",
+        "-o", "printer-error-policy=retry-job",
+        "-E")
+    run("lpadmin", "-d", cfg.queue)
+    run("cupsaccept", cfg.queue)
+    log.info("Queue %s points at %s", cfg.queue, device_uri(host))
+
+
+def set_device(cfg: Config, host: str) -> None:
+    run("lpadmin", "-p", cfg.queue, "-v", device_uri(host))
+    log.info("Queue %s now points at %s", cfg.queue, device_uri(host))
+
+
+class Status(Enum):
+    ONLINE = "online"
+    ASLEEP = "asleep"
+    OFFLINE = "offline"
+
+
+def report_status(cfg: Config, status: Status, host: str | None) -> None:
+    """Shows the status on devices without ever stopping the queue.
+
+    A stopped queue would hold the very job that wakes a sleeping printer. While the printer
+    is off, CUPS's socket backend waits for it with the job in hand, so nothing is lost.
+    """
+    if status is Status.OFFLINE:
+        message = (f"Offline: not answering at {host}. Jobs will print when it is back." if host
+                   else "Looking for the printer on the network. Jobs will print once it is found.")
+        reason = "offline-report"
+    elif status is Status.ASLEEP:
+        message, reason = "Asleep. A print job wakes it.", "none"
+    else:
+        message, reason = "", "none"
+    run("ipptool", "-t", "-d", "state=3", "-d", f"reason={reason}", "-d", f"message={message}",
+        f"ipp://localhost/printers/{cfg.queue}", str(STATE_TEST))
+    log.log(logging.WARNING if status is Status.OFFLINE else logging.INFO,
+            "Printer%s is %s", f" at {host}" if host else "", status.value)
+
+
+def mac_address(host: str) -> str | None:
+    """The MAC address host answers ARP with, if it answers at all.
+
+    Canon's network card keeps answering ARP in sleep mode, when every port is closed.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.sendto(b"", (host, 9))
+        except OSError:
+            return None
+    time.sleep(1)
+    for line in Path("/proc/net/arp").read_text().splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 4 and fields[0] == host and fields[2] == "0x2":
+            return fields[3].lower()
+    return None
+
+
+def configure_scanner(cfg: Config, host: str) -> None:
+    if not cfg.scanner:
+        return
+    PIXMA_CONF.write_text(f"mfnp://{host}\n")
+    AIRSANE_OPTIONS.parent.mkdir(parents=True, exist_ok=True)
+    location = cfg.location or cfg.display_name
+    AIRSANE_OPTIONS.write_text(f"location {location}\n")
+    subprocess.run(["s6-svc", "-r", AIRSANE_SERVICE], capture_output=True)
+    log.info("Scanner points at mfnp://%s", host)
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(host: str | None, mac: str | None) -> None:
+    STATE_FILE.write_text(json.dumps({"host": host, "mac": mac}))
+
+
+def main() -> None:
+    cfg = Config.load()
+    logging.basicConfig(
+        level=getattr(logging, cfg.log_level.upper(), logging.INFO),
+        format="[%(asctime)s] %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    saved = load_state()
+    host = cfg.printer_host or saved.get("host")
+    mac = saved.get("mac") if host == saved.get("host") else None
+    configure_queue(cfg, host)
+
+    status: Status | None = None
+    misses = 0
+    failed_searches = 0
+    while True:
+        searching = not cfg.printer_host and (
+            host is None or misses == OFFLINE_AFTER_MISSES or (misses and misses % REDISCOVER_EVERY_MISSES == 0))
+        if searching:
+            found = discover(cfg.printer_model, report=failed_searches % 20 == 0)
+            failed_searches = 0 if found else failed_searches + 1
+            if found and found.host != host:
+                log.info("Found %s at %s over %s", found.model, found.host, found.via)
+                host, mac = found.host, None
+                save_state(host, mac)
+                set_device(cfg, host)
+                status = None
+
+        if host and answers(host, cfg.printer_model):
+            misses = 0
+            current = Status.ONLINE
+            seen = mac_address(host)
+            if seen and seen != mac:
+                mac = seen
+                save_state(host, mac)
+        elif host and mac and mac_address(host) == mac:
+            misses = 0
+            current = Status.ASLEEP
+        else:
+            misses += 1
+            current = status if host and misses < OFFLINE_AFTER_MISSES and status else Status.OFFLINE
+
+        if current is not status:
+            report_status(cfg, current, host)
+            if current is Status.ONLINE and status is not Status.ASLEEP:
+                configure_scanner(cfg, host)
+            status = current
+
+        time.sleep(CHECK_INTERVAL)
+
+if __name__ == "__main__":
+    main()

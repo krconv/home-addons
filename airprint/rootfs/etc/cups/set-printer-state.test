@@ -1,0 +1,15 @@
+# Used by printer-manager: ipptool -d state=3|5 -d reason=... -d message=... <printer-uri> this-file
+# cupsdisable -r does not keep its message, and only this sets offline-report,
+# which is what iOS, macOS and Home Assistant read as "offline".
+{
+  OPERATION CUPS-Add-Modify-Printer
+  GROUP operation-attributes-tag
+  ATTR charset attributes-charset utf-8
+  ATTR naturalLanguage attributes-natural-language en
+  ATTR uri printer-uri $uri
+  GROUP printer-attributes-tag
+  ATTR enum printer-state $state
+  ATTR keyword printer-state-reasons $reason
+  ATTR text printer-state-message "$message"
+  STATUS successful-ok
+}
