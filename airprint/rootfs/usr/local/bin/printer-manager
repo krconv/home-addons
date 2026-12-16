@@ -414,7 +414,9 @@ def main() -> None:
 
         if current is not status:
             report_status(cfg, current, host)
-            if current is Status.ONLINE and status is not Status.ASLEEP:
+            # AirSane only looks for scanners when it starts, and a sleeping
+            # printer doesn't answer it, so it restarts each time the printer wakes.
+            if current is Status.ONLINE:
                 configure_scanner(cfg, host)
             status = current
 
