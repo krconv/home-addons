@@ -31,11 +31,16 @@ REDISCOVER_EVERY_MISSES = 10
 PRINTER_TYPES = {"_printer._tcp", "_pdl-datastream._tcp", "_ipp._tcp", "_ipps._tcp", "_scanner._tcp", "_uscan._tcp"}
 PLACEHOLDER_URI = "socket://printer-not-found.invalid:9100"
 
+# Canon's filter accepts CNColorMode=Auto even where the PPD doesn't list it: pages
+# with no color print with black toner only, instead of as four-color black that
+# shows color fringes when the toners are misaligned.
+CANON_AUTO_COLOR = '*CNColorMode Auto/Auto: "<< >>setpagedevice"\n'
+
 # Lets the iOS and macOS "Black & White" switch and draft quality reach Canon's own
 # options, which CUPS does not map by itself.
 CANON_PRESETS = """
 *APPrinterPreset Color/Color: "
-  *CNColorMode color
+  *CNColorMode Auto
   *CNDraftMode False
   com.apple.print.preset.graphicsType General
   com.apple.print.preset.quality mid
@@ -51,7 +56,7 @@ CANON_PRESETS = """
   com.apple.print.preset.output-mode monochrome"
 *End
 *APPrinterPreset Color_Draft/Color Toner Save: "
-  *CNColorMode color
+  *CNColorMode Auto
   *CNDraftMode True
   com.apple.print.preset.graphicsType General
   com.apple.print.preset.quality low
@@ -264,6 +269,9 @@ def device_uri(host: str | None) -> str:
 def prepare_ppd(name: str) -> Path:
     text = (PPD_DIR / name).read_text(encoding="latin-1")
     if "*OpenUI *CNColorMode" in text and "*APPrinterPreset" not in text:
+        text = re.sub(r"^\*DefaultCNColorMode: .*$", "*DefaultCNColorMode: Auto", text, flags=re.M)
+        if "*CNColorMode Auto/" not in text:
+            text = re.sub(r"^(\*CNColorMode color/[^\n]*\n)", lambda m: CANON_AUTO_COLOR + m.group(1), text, flags=re.M)
         text += CANON_PRESETS
     PATCHED_PPD.parent.mkdir(parents=True, exist_ok=True)
     PATCHED_PPD.write_text(text, encoding="latin-1")
