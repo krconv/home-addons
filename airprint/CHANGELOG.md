@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.3
+
+- Match the printer when it reports itself as "Canon MF8050" over SNMP. The old default model pattern needed a "C" after the number, so the add-on reported an awake printer as asleep. If you changed `printer_model`, update it to `MF8000|MF80[0-9]0`.
+
 ## 1.1.2
 
 - Log each printer check at the debug log level.
