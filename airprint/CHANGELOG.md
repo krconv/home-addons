@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- Log each printer check at the debug log level.
+
 ## 1.1.1
 
 - Point AirSane at the scanner each time the printer wakes, so the scanner shows up when the add-on starts while the printer is asleep.

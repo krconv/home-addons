@@ -199,9 +199,10 @@ def answers(host: str, model: re.Pattern) -> bool:
     for port in (515, 80, 443):
         try:
             with socket.create_connection((host, port), timeout=2):
+                log.debug("%s answers on port %d", host, port)
                 return True
-        except OSError:
-            pass
+        except OSError as error:
+            log.debug("%s port %d: %s", host, port, error)
     return False
 
 
@@ -412,6 +413,7 @@ def main() -> None:
             misses += 1
             current = status if host and misses < OFFLINE_AFTER_MISSES and status else Status.OFFLINE
 
+        log.debug("Printer at %s checks as %s (misses %d)", host, current.value, misses)
         if current is not status:
             report_status(cfg, current, host)
             # AirSane only looks for scanners when it starts, and a sleeping
