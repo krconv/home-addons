@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0
+
+- Build SANE's pixma backend from source, which knows the MF8000 Series network scanner, so AirScan finds the scanner.
+
 ## 1.0.2
 
 - Take the printer's MAC address from its first ARP answer when none is saved yet, so a sleeping printer shows as asleep.
