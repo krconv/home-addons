@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0
+
+- Print color jobs in Canon's automatic color mode, so pages without color use black toner only. Before, black text in a color job printed with all four toners and showed color fringes when they were misaligned.
+
 ## 1.1.3
 
 - Match the printer when it reports itself as "Canon MF8050" over SNMP. The old default model pattern needed a "C" after the number, so the add-on reported an awake printer as asleep. If you changed `printer_model`, update it to `MF8000|MF80[0-9]0`.

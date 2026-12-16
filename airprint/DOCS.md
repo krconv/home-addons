@@ -5,7 +5,7 @@ Shares a Canon UFRII network printer with iPhones, iPads and Macs as an AirPrint
 ## How it works
 
 - **Finding the printer.** The add-on browses mDNS for a printer whose name or model matches `printer_model`, then falls back to an SNMP sweep. It never matches its own advertisement. When the printer stops answering it looks again after a minute, then every five minutes, so a new DHCP address is picked up without changing any settings.
-- **Printing.** CUPS runs Canon's UFRII driver and shares the queue over Bonjour with the records iOS expects. iOS's Black & White switch and draft quality map to the driver's color mode and toner save.
+- **Printing.** CUPS runs Canon's UFRII driver and shares the queue over Bonjour with the records iOS expects. iOS's Black & White switch and draft quality map to the driver's color mode and toner save. Color jobs use the driver's automatic color mode, so a page with no color on it prints with black toner only. Black text on a page that also has color still prints with all four toners.
 - **Asleep and offline.** Every 30 seconds the add-on checks that the printer answers SNMP with its model name, or its LPD or web port. When those close in sleep mode but its network card still answers ARP with the same MAC address, devices show it as asleep; a print job wakes it. When nothing answers for a minute, devices and Home Assistant show it as offline. The queue never pauses either way: jobs go to the printer, and while it's off CUPS keeps retrying until it's back.
 - **Paper.** iPhones choose paper from what the queue reports as loaded, which is `paper_size`.
 - **Updates.** The queue and its TLS certificate are kept in the add-on's data, so after an update iPhones still see the same printer instead of warning that it changed.
