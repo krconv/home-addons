@@ -9,7 +9,7 @@ Shares a Canon UFRII network printer with iPhones, iPads and Macs as an AirPrint
 - **Asleep and offline.** Every 30 seconds the add-on checks that the printer answers SNMP with its model name, or its LPD or web port. When those close in sleep mode but its network card still answers ARP with the same MAC address, devices show it as asleep; a print job wakes it. When nothing answers for a minute, devices and Home Assistant show it as offline. The queue never pauses either way: jobs go to the printer, and while it's off CUPS keeps retrying until it's back.
 - **Paper.** iPhones choose paper from what the queue reports as loaded, which is `paper_size`.
 - **Updates.** The queue and its TLS certificate are kept in the add-on's data, so after an update iPhones still see the same printer instead of warning that it changed.
-- **Scanning.** AirSane serves the scanner over eSCL (AirScan) through SANE's pixma backend, using Canon's MFNP network protocol. Image Capture, Preview, Windows 10 and 11, and the Mopria Scan app on Android can use it.
+- **Scanning.** AirSane serves the scanner over eSCL (AirScan) through SANE's pixma backend, using Canon's MFNP network protocol. The add-on builds the pixma backend from SANE's source, because Debian's release doesn't know the "MF8000 Series" network scanner. Image Capture, Preview, Windows 10 and 11, and the Mopria Scan app on Android can use it.
 
 ## Options
 
@@ -24,6 +24,5 @@ Shares a Canon UFRII network printer with iPhones, iPads and Macs as an AirPrint
 ## Limits
 
 - The MF8050Cn drops off the network when its DHCP lease runs out in sleep mode. Give it a fixed address on its panel (Network Settings, TCP/IP Settings, IPv4 Settings).
-- Scanning needs a SANE release newer than the one Debian ships, which knows the "MF8000 Series" network scanner. Until then AirSane finds no scanner.
 - The MF8050Cn has no automatic two-sided printing (only the MF8350Cdn does), so devices don't offer duplex.
 - The CUPS web interface is at port 631 on the Home Assistant host. Anyone on the LAN can view the queue and cancel jobs; printer settings only change through the add-on options.

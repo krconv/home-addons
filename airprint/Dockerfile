@@ -11,6 +11,29 @@ RUN apt-get update \
     && make -C /build -j"$(nproc)" airsaned \
     && install -m 0755 /build/airsaned /usr/local/bin/airsaned
 
+FROM $BUILD_FROM AS sane
+
+# Debian's pixma backend predates support for the MF8000 Series over the
+# network, which landed after 1.4.0. Only the pixma backend is built, and it
+# replaces Debian's copy of that one module.
+ARG SANE_COMMIT=0716533a91b23cf0a911aa036a1fbf6f81141d98
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates autoconf autoconf-archive automake autopoint gettext \
+        git libtool make gcc pkg-config python3 \
+        libjpeg-dev libpng-dev libusb-1.0-0-dev libxml2-dev \
+    && git clone --filter=blob:none https://gitlab.com/sane-project/backends.git /src \
+    && git -C /src checkout "${SANE_COMMIT}" \
+    && cd /src \
+    && ./autogen.sh \
+    && ./configure BACKENDS=pixma --prefix=/usr --sysconfdir=/etc \
+        --libdir="/usr/lib/$(gcc -print-multiarch)" --disable-locking --without-v4l \
+    && make -j"$(nproc)" -C lib \
+    && make -j"$(nproc)" -C sanei \
+    && make -j"$(nproc)" -C backend \
+    && install -D -m 0644 backend/.libs/libsane-pixma.so.1.*.* \
+        "/out/usr/lib/$(gcc -print-multiarch)/sane/libsane-pixma.so.1"
+
 FROM $BUILD_FROM
 
 RUN apt-get update \
@@ -33,4 +56,5 @@ RUN dpkg-deb -x /tmp/drivers/cnrdrvcups-ufr2-uk_*_"$(dpkg --print-architecture)"
     && ! ldd /usr/lib/cups/filter/rastertoufr2 /usr/bin/cnpkmoduleufr2r /usr/lib/libcanonufr2r.so.1 /usr/lib/libufr2filterr.so.1 | grep "not found"
 
 COPY --from=airsane /usr/local/bin/airsaned /usr/local/bin/airsaned
+COPY --from=sane /out /
 COPY rootfs /
