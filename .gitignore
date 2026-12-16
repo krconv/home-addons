@@ -2,3 +2,4 @@
 .docker/
 .env
 scripts/tests/hvac/out/
+__pycache__/
