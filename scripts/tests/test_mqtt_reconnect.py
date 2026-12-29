@@ -11,7 +11,7 @@ from src import mqtt, zigbee_watchdog
 @pytest.fixture
 def client(monkeypatch):
     cls = next(c.cell_contents for c in mqtt.MqttClient.__closure__ if isinstance(c.cell_contents, type))
-    client = cls(logging.getLogger("test"), dict(mqtt_host="localhost", mqtt_username="", mqtt_password=""))
+    client = cls(logging.getLogger("test"), {"mqtt_host": "localhost", "mqtt_username": "", "mqtt_password": ""})
     broker = Mock()
     broker.subscribe.return_value = broker.unsubscribe.return_value = (0, 1)
     broker.loop_start.side_effect = lambda: broker.on_connect(broker, None, {}, 0)
