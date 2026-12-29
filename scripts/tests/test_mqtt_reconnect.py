@@ -44,6 +44,19 @@ def test_reconnect_restores_each_filter_once_before_retained_bridge_state(client
     assert health.bridge_session is not None
 
 
+def test_offline_hint_ignores_retained_replay_but_normal_subscriber_receives_it(client):
+    broker = client._client
+    normal, live = Mock(), Mock()
+    client.subscribe("+/availability", normal)
+    client.subscribe("+/availability", live, live_only=True)
+    msg = SimpleNamespace(topic="lamp/availability", payload=b"offline", retain=True)
+    broker.on_message(broker, None, msg)
+    msg.retain = False
+    broker.on_message(broker, None, msg)
+    live.assert_called_once_with("lamp/availability", "offline")
+    assert normal.call_count == 2
+
+
 def test_reconnect_does_not_restore_removed_callbacks(client):
     broker = client._client
     first, second = Mock(), Mock()

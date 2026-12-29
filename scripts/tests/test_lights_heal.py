@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import json
 import logging
 from types import SimpleNamespace
 
@@ -114,6 +115,78 @@ def test_health_checks_skip_a_degraded_network(monkeypatch):
 def circuit(name, *switches, base="a"):
     return LightCircuit(id=name, group_id=f"{base}1",
                         switches=[SwitchDevice(ieee=i, type="hardwired") for i in switches])
+
+
+def test_live_failure_hints_coalesce_per_bridge_and_recheck_only_affected_circuits(monkeypatch):
+    a, _ = app()
+    base = "zigbee2mqtt-a"
+    circuits = [circuit("kitchen", "aa:00"), circuit("bedroom", "bb:00"), circuit("hall", "cc:00")]
+    circuits[0].lights = [LightDevice(ieee="dd:00")]
+    a._config = lights_app.LightsConfig(circuits=[*circuits, circuit("garage", "ee:00", base="b")], schedule=[])
+    a._zigbee = client("aa:00", "bb:00", "cc:00", "dd:00", "ee:00")
+    for d in a._zigbee._devices_by_ieee.values():
+        d.model_id = "VZM31-SN"
+    a._zigbee._devices_by_ieee["ee:00"].base_topic = "zigbee2mqtt-b"
+    a._zigbee._inventory["zigbee2mqtt-b"] = {"ee:00"}
+    a._healing_circuits, a._sync_tasks = set(), {}
+    a._seconds_until_next_interval = lambda minutes: 900
+    subscriptions, reads, checks, samples, delays = {}, [], [], [], []
+    blocked = asyncio.Event()
+    done = asyncio.Event()
+    a._mqtt.subscribe = lambda topic, callback, **kwargs: subscriptions.update({topic: callback})
+    failure = json.dumps({"level": "error", "message": "Publish 'set' 'state' to 'dd:00' failed: MAC_NO_ACK"})
+
+    async def read(device, timeout):
+        reads.append(device.friendly_name)
+        return True
+
+    async def heal(c, now):
+        checks.append(c.id)
+        if c.id == "garage":
+            await blocked.wait()
+        if checks.count("kitchen") == 2:
+            done.set()
+        return False
+
+    async def scenario():
+        a._loop = asyncio.get_running_loop()
+        a._zigbee.is_device_responsive = read
+        a._heal_circuit_if_needed = heal
+        task = asyncio.create_task(a._health_loop())
+        try:
+            async with asyncio.timeout(1):
+                while len(checks) < 4:
+                    await asyncio.sleep(0)
+                log = subscriptions[f"{base}/bridge/logging"]
+                offline = subscriptions[f"{base}/+/availability"]
+                for _ in range(20):
+                    log(f"{base}/bridge/logging", failure)
+                    offline(f"{base}/bb:00/availability", '{"state":"offline"}')
+                await done.wait()
+                log(f"{base}/bridge/logging", failure)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    original_sleep = asyncio.sleep
+
+    async def delay(seconds):
+        if seconds == 60:
+            delays.append(seconds)
+            return
+        await original_sleep(seconds)
+
+    monkeypatch.setattr(zigbee_watchdog, "observe", lambda base, session, sample: samples.append((base, sample.total)))
+    monkeypatch.setattr(asyncio, "sleep", delay)
+    asyncio.run(scenario())
+    assert delays == [60]
+    assert checks[-2:] == ["bedroom", "kitchen"]
+    assert checks.count("hall") == checks.count("garage") == 1
+    assert reads.count("ee:00") == 1
+    assert samples.count((base, 3)) == 2
+    assert samples.count(("zigbee2mqtt-b", 1)) == 1
 
 
 def test_removed_switch_cannot_vote_from_cached_inventory():
