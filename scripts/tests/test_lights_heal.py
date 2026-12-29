@@ -337,3 +337,20 @@ def test_early_check_cannot_turn_off_after_quiet_hours_or_bridge_hold_begin(monk
     writes.clear()
     assert not asyncio.run(a._reset_and_reconnect_circuit(circuit("shared", SWITCH), []))
     assert not writes
+
+
+def test_a_hold_between_off_writes_turns_the_first_switch_back_on():
+    a, _ = app()
+    a._zigbee = client(BULB, SWITCH)
+    first, second = a._zigbee._devices_by_ieee[BULB], a._zigbee._devices_by_ieee[SWITCH]
+    writes = []
+
+    async def write(device, key, value, **kwargs):
+        writes.append((device.friendly_name, value))
+        device.state.properties[key] = value
+        device.state.update.set()
+        device.state.update = asyncio.Event()
+
+    a._zigbee.set_property = write
+    assert not asyncio.run(a._power_cycle_switches([first, second], 1, lambda: not writes))
+    assert writes == [(BULB, "OFF"), (BULB, "ON")]

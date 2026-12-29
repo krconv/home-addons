@@ -1014,13 +1014,24 @@ class LightsApp:
             f"Power cycling switch {', '.join([s.friendly_name for s in devices])} for {cycles} cycles"
         )
         for cycle in range(cycles):
+            written = []
             for device in devices:
+                def can_write(device=device):
+                    if not can_reset():
+                        return False
+                    written.append(device)
+                    return True
+
                 if not await self._zigbee.set_and_verify_property(
-                    device, "state", "OFF", can_write=can_reset
+                    device, "state", "OFF", can_write=can_write
                 ):
                     self.logger.error(
                         f"Failed to turn off switch {device.friendly_name}"
                     )
+                    # An unverified or earlier OFF may have applied; don't leave it dark.
+                    for off in devices:
+                        if off in written:
+                            await self._zigbee.set_and_verify_property(off, "state", "ON")
                     return False
 
             await asyncio.sleep(2)
