@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import random
+import time
 import typing
 
 import pydantic
@@ -33,6 +34,24 @@ class LightCircuit(pydantic.BaseModel):
     group_id: str
     lights: list[LightDevice] = []
     switches: list[SwitchDevice]
+
+    @property
+    def hardwired(self) -> set[str]:
+        return {zigbee.normalize_ieee(s.ieee.lower().replace(":", ""))
+                for s in self.switches if s.type == "hardwired"}
+
+
+def independent_circuits(circuits: list[LightCircuit]) -> list[set[str]]:
+    """Merge circuits linked by shared switches. Keep even empty sets as unknowns."""
+    groups: list[set[str]] = []
+    for circuit in circuits:
+        switches = circuit.hardwired
+        for group in groups.copy():
+            if switches & group:
+                groups.remove(group)
+                switches.update(group)
+        groups.append(switches)
+    return groups
 
 
 class LightCircuitHealth(pydantic.BaseModel):
@@ -415,8 +434,7 @@ class LightsApp:
             await asyncio.sleep(self._seconds_until_next_interval(5))
 
     async def _health_loop(self):
-        """Run health checks aligned to every 15-minute mark."""
-        await asyncio.sleep(self._seconds_until_next_interval(15))
+        """Check on startup, then at each 15-minute mark."""
         while True:
             try:
                 await self._run_healthchecks(datetime.datetime.now())
@@ -476,21 +494,84 @@ class LightsApp:
             if tasks:
                 await asyncio.gather(*tasks)
 
+    async def _check_switches(self, base: str, circuits: list[LightCircuit]) -> set[str] | None:
+        """Read each hardwired switch at most twice. None defers this bridge's sweep."""
+        def current_session():
+            return zigbee_watchdog.probe_session(base, self._mqtt.connection_id)
+
+        session = current_session()
+        if session is None:
+            # The retained bridge/state can arrive after the apps finish initializing.
+            await asyncio.sleep(5)
+            session = current_session()
+            if session is None:
+                return None
+
+        started = time.monotonic()
+        slots = asyncio.Semaphore(2)
+        targets = {}
+        for circuit in circuits:
+            for ieee in sorted(circuit.hardwired):
+                if ieee in targets:
+                    continue
+                device = self._zigbee.probe_target(base, ieee)
+                if device and device.model_id in zigbee_watchdog.PROBE_MODELS:
+                    targets[ieee] = (device, device.state.update)
+
+        async def read(ieee: str) -> bool | None:
+            device, report = targets[ieee]
+            async with slots:
+                if current_session() is not session:
+                    return None
+                if report.is_set():
+                    return True
+                try:
+                    return await self._zigbee.is_device_responsive(device, timeout=5)
+                except Exception as e:
+                    self.logger.warning(f"Cannot check {device.friendly_name}: {e}")
+                    return None
+
+        first = dict(zip(targets, await asyncio.gather(*(read(i) for i in targets))))
+        misses = [i for i in targets if not first[i]]
+        second = dict(zip(misses, await asyncio.gather(*(read(i) for i in misses))))
+        if current_session() is not session or time.monotonic() - started >= zigbee_watchdog.SWITCH_SAMPLE_MAX_AGE_S:
+            return None
+
+        answered, timed_out = set(), set()
+        for ieee, (device, report) in targets.items():
+            if self._zigbee.probe_target(base, ieee) is not device:
+                continue
+            if first[ieee] or second.get(ieee) or report.is_set():
+                answered.add(ieee)
+            elif first[ieee] is False and second[ieee] is False:
+                timed_out.add(ieee)
+
+        groups = independent_circuits(circuits)
+        failed = sum(1 for group in groups if group and group <= timed_out)
+        unknown = len(groups) - failed - sum(1 for group in groups if group & answered)
+        sample = zigbee_watchdog.SwitchSample(started, len(groups), failed, unknown)
+        zigbee_watchdog.observe(base, session, sample)
+        self.logger.info(f"{base}: {failed}/{len(groups)} circuits timed out, {unknown} unknown")
+        return timed_out
+
     async def _run_healthchecks(self, now: datetime.datetime) -> None:
         if self._health_lock.locked():
             return
         async with self._health_lock:
             self.logger.info("Running health checks for all circuits")
-            calculated_lighting = [
-                (self._calculate_circuit_lighting(circuit, now), circuit)
-                for circuit in self._config.circuits
-            ]
-            for (brightness, temperature), circuit in calculated_lighting:
-                if zigbee_watchdog.degraded(self._base_topic(circuit)):
-                    self.logger.info(
-                        f"Skipping health check for {circuit.friendly_name}: "
-                        f"{self._base_topic(circuit)} is degraded"
-                    )
+            circuits = sorted(self._config.circuits, key=self._is_bedroom, reverse=True)
+            by_base: dict[str, list[LightCircuit]] = {}
+            for circuit in circuits:
+                by_base.setdefault(self._base_topic(circuit), []).append(circuit)
+            # Never queue the second bridge's bedroom reads behind a lengthy reset.
+            checks = await asyncio.gather(*(self._check_switches(base, batch)
+                                            for base, batch in by_base.items()))
+            misses = dict(zip(by_base, checks))
+            for circuit in circuits:
+                base = self._base_topic(circuit)
+                failed = misses[base]
+                if failed is None or zigbee_watchdog.degraded(base) or circuit.hardwired & failed:
+                    self.logger.info(f"Skipping {circuit.friendly_name}: bridge or switch unavailable")
                     continue
                 # Block switch-state reconciles and scheduled lighting updates
                 # while a circuit is being checked/healed: the heal path
@@ -505,9 +586,12 @@ class LightsApp:
                         if nightlight is not None:
                             await self._apply_nightlight(circuit, nightlight)
                         else:
+                            brightness, temperature = self._calculate_circuit_lighting(circuit, now)
                             await self._update_circuit_lighting(
                                 circuit, brightness, temperature, 1
                             )
+                except Exception:
+                    self.logger.exception(f"Health check failed for {circuit.friendly_name}")
                 finally:
                     self._healing_circuits.discard(circuit.id)
 
@@ -677,9 +761,6 @@ class LightsApp:
         lights = self._zigbee.get_devices_by_ieee(
             [light.ieee for light in circuit.lights]
         )
-        switches = self._zigbee.get_devices_by_ieee(
-            [switch.ieee for switch in circuit.switches]
-        )
         if health.missing_switches:
             self.logger.error(
                 f"Circuit {circuit.friendly_name}: switches {health.missing_switches} are not on any bridge; "
@@ -696,7 +777,7 @@ class LightsApp:
                 f"Circuit {circuit.friendly_name}: lights {health.missing_lights} are not on any bridge; "
                 "power-cycling to rejoin them"
             )
-            await self._reset_and_reconnect_circuit(
+            return await self._reset_and_reconnect_circuit(
                 circuit, health.unresponsive_devices, health.missing_lights
             )
         elif health.unresponsive_devices:
@@ -711,7 +792,7 @@ class LightsApp:
                         circuit, health.unresponsive_devices
                     )
                     return False
-                await self._reset_and_reconnect_circuit(
+                return await self._reset_and_reconnect_circuit(
                     circuit, health.unresponsive_devices
                 )
             else:
@@ -722,8 +803,9 @@ class LightsApp:
             for device in health.ungrouped_devices:
                 group = self._zigbee.get_group_by_id(circuit.group_id)
                 await self._zigbee.add_to_group(device, group)
+            return True
 
-        return True
+        return False
 
     async def _disable_smart_bulb_mode(
         self,
@@ -765,9 +847,20 @@ class LightsApp:
         self,
         circuit: LightCircuit,
         unresponsive_devices: list[zigbee.ZigBeeDevice],
-        missing_lights: list[str] = (),
-    ):
+        missing_lights: typing.Sequence[str] = (),
+    ) -> bool:
         """Attempt to recover unresponsive lights, and rejoin lights that left the network."""
+        base = self._base_topic(circuit)
+        session = zigbee_watchdog.probe_session(base, self._mqtt.connection_id)
+
+        def can_reset() -> bool:
+            return (session is not None and session is zigbee_watchdog.probe_session(base, self._mqtt.connection_id)
+                    and not zigbee_watchdog.degraded(base)
+                    and not (self._is_bedroom(circuit)
+                             and self._is_within_quiet_hours(datetime.datetime.now().time())))
+
+        if not can_reset():
+            return False
         hardwired_switches = self._zigbee.get_devices_by_ieee(
             [s.ieee for s in circuit.switches if s.type == "hardwired"]
         )
@@ -776,10 +869,10 @@ class LightsApp:
             self.logger.error(
                 f"No hardwired switch found for circuit {circuit.friendly_name}"
             )
-            return
+            return False
         elif any(switch in unresponsive_devices for switch in hardwired_switches):
             self.logger.error("Switch is unresponsive, cannot perform reset")
-            return
+            return False
 
         initial_state = hardwired_switches[0].state.properties["state"]
         self.logger.info(
@@ -798,13 +891,13 @@ class LightsApp:
                     self.logger.error(
                         f"Failed to disable smart mode on {switch.friendly_name}"
                     )
-                    return
+                    return False
 
-            if not await self._power_cycle_switches(hardwired_switches, 4):
+            if not await self._power_cycle_switches(hardwired_switches, 4, can_reset):
                 self.logger.error(
                     f"Failed to power cycle switch {', '.join([s.friendly_name for s in hardwired_switches])}"
                 )
-                return
+                return False
 
             lights = self._zigbee.get_devices_by_ieee(
                 [light.ieee for light in circuit.lights]
@@ -815,7 +908,9 @@ class LightsApp:
 
             missing = list(missing_lights)
             for attempt in range(3):
-                if not await self._power_cycle_switches(hardwired_switches, 1):
+                if not await self._power_cycle_switches(hardwired_switches, 1, can_reset):
+                    if not can_reset():
+                        return False
                     continue
 
                 if not await self._zigbee.permit_join(hardwired_switches[0], 120):
@@ -842,7 +937,7 @@ class LightsApp:
             for device in lights:
                 await self._zigbee.add_to_group(device, group)
 
-            self.logger.info(f"Successfully reset circuit {circuit.friendly_name}")
+            return not missing and not unresponsive_devices
 
         finally:
             for switch in hardwired_switches:
@@ -857,7 +952,7 @@ class LightsApp:
             )
 
     async def _power_cycle_switches(
-        self, devices: list[zigbee.ZigBeeDevice], cycles: int = 5
+        self, devices: list[zigbee.ZigBeeDevice], cycles: int, can_reset: typing.Callable[[], bool]
     ):
         """Power cycle a switch by turning it off/on multiple times."""
         self.logger.info(
@@ -866,7 +961,7 @@ class LightsApp:
         for cycle in range(cycles):
             for device in devices:
                 if not await self._zigbee.set_and_verify_property(
-                    device, "state", "OFF"
+                    device, "state", "OFF", can_write=can_reset
                 ):
                     self.logger.error(
                         f"Failed to turn off switch {device.friendly_name}"

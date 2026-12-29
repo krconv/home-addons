@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import logging
+from types import SimpleNamespace
 
 from src import lights_app, zigbee, zigbee_watchdog
 from src.lights_app import LightCircuit, LightCircuitHealth, LightDevice, SwitchDevice
@@ -24,6 +25,8 @@ def client(*ieees):
     c = ZigBeeClientClass.__new__(ZigBeeClientClass)
     c.logger = logging.getLogger("test")
     c._devices_by_ieee = {i: device(i) for i in ieees}
+    c._devices_ieees_by_friendly_name = {i: i for i in ieees}
+    c._inventory = {"zigbee2mqtt-a": set(ieees)}
     return c
 
 
@@ -31,10 +34,12 @@ def app(circuit_id="kitchen"):
     a = lights_app.LightsApp.__new__(lights_app.LightsApp)
     a.logger = logging.getLogger("test")
     a._zigbee = client(BULB, SWITCH)
+    a._mqtt = SimpleNamespace(connection_id=object())
     a.resets = []
 
     async def reset(circuit, unresponsive, missing=()):
         a.resets.append(list(missing))
+        return True
 
     async def health(circuit):
         missing_lights = a._zigbee.missing_ieees([d.ieee for d in circuit.lights])
@@ -104,3 +109,136 @@ def test_health_checks_skip_a_degraded_network(monkeypatch):
     monkeypatch.setattr(zigbee_watchdog, "degraded", lambda base: base == "zigbee2mqtt-a")
     asyncio.run(a._run_healthchecks(NOON))
     assert checked == ["porch"]
+
+
+def circuit(name, *switches, base="a"):
+    return LightCircuit(id=name, group_id=f"{base}1",
+                        switches=[SwitchDevice(ieee=i, type="hardwired") for i in switches])
+
+
+def test_removed_switch_cannot_vote_from_cached_inventory():
+    c = client(SWITCH)
+    base = "zigbee2mqtt-a"
+    assert c.probe_target(base, SWITCH) is not None
+    c._on_devices_received(base, asyncio.Event())("topic", "[]")
+    assert c.probe_target(base, SWITCH) is None
+
+
+def test_switch_sample_keeps_unknowns_and_collapses_shared_circuits(monkeypatch):
+    a, _ = app()
+    a._zigbee = client("aa:00", "bb:00", "cc:00", "dd:00", "ee:00")
+    for d in a._zigbee._devices_by_ieee.values():
+        d.model_id = "VZM31-SN"
+    a._zigbee._devices_by_ieee["ee:00"].interviewing = True
+    circuits = [circuit("first", "aa:00"), circuit("second", "bb:00"),
+                circuit("linked", "0xAA00", "bb:00"), circuit("other", "cc:00"),
+                circuit("not_ready", "ee:00"), circuit("absent", "ff:00"),
+                circuit("no_sentinel"), circuit("broken_read", "dd:00")]
+    calls, samples = [], []
+
+    async def read(device, timeout):
+        calls.append(device.friendly_name)
+        if device.friendly_name == "dd:00":
+            raise ConnectionError
+        return False
+
+    a._zigbee.is_device_responsive = read
+    monkeypatch.setattr(zigbee_watchdog, "observe", lambda base, session, sample: samples.append(sample))
+    asyncio.run(a._check_switches("zigbee2mqtt-a", circuits))
+    assert calls == ["aa:00", "bb:00", "cc:00", "dd:00"] * 2
+    sample, = samples
+    assert (sample.total, sample.timed_out, sample.unknown) == (6, 2, 4)
+    assert not sample.widespread(sample.started)
+
+
+def test_fresh_switch_reads_clear_a_delivery_hold_without_waiting_for_expiry(monkeypatch):
+    a, _ = app()
+    base = "zigbee2mqtt-a"
+    bridge = zigbee_watchdog.Health()
+    clock = lights_app.time.monotonic
+    bridge.bridge_state(True, clock(), a._mqtt.connection_id)
+    watchdog = SimpleNamespace(health={base: bridge}, _mqtt=a._mqtt, _clock=clock)
+    monkeypatch.setattr(zigbee_watchdog, "_instance", watchdog)
+    a._zigbee = client("aa:00", "bb:00")
+    for d in a._zigbee._devices_by_ieee.values():
+        d.model_id = "VZM31-SN"
+    circuits = [circuit("kitchen", "aa:00"), circuit("bedroom", "bb:00")]
+    answers = iter([False, False, False, False, True, False, False])
+
+    async def read(device, timeout):
+        return next(answers)
+
+    a._zigbee.is_device_responsive = read
+    asyncio.run(a._check_switches(base, circuits))
+    assert bridge.degraded(clock())
+    asyncio.run(a._check_switches(base, circuits))
+    assert not bridge.degraded(clock())
+    assert bridge.sample.timed_out == 1
+
+
+def test_startup_reads_bedrooms_first_and_confirms_before_any_repairs(monkeypatch):
+    a, _ = app()
+    a._zigbee = client("aa:00", "bb:00", "cc:00", "dd:00")
+    for d in a._zigbee._devices_by_ieee.values():
+        d.model_id = "VZM31-SN"
+    a._zigbee._devices_by_ieee["dd:00"].base_topic = "zigbee2mqtt-b"
+    a._zigbee._inventory["zigbee2mqtt-b"] = {"dd:00"}
+    a._config = lights_app.LightsConfig(circuits=[
+        circuit("kitchen", "aa:00"), circuit("bedroom", "bb:00"),
+        circuit("office", "cc:00"), circuit("bedroom_b", "dd:00", base="b")], schedule=[])
+    a._healing_circuits, a._sync_tasks = set(), {}
+    reads, checked, sleeps = [], [], []
+    active = peak = 0
+    yield_control = asyncio.sleep
+
+    async def read(device, timeout):
+        nonlocal active, peak
+        name = device.friendly_name
+        reads.append((name, timeout))
+        if device.base_topic == "zigbee2mqtt-a":
+            active += 1
+            peak = max(peak, active)
+            await yield_control(0)
+            active -= 1
+        return name not in {"bb:00", "cc:00"} or (name == "bb:00" and reads.count((name, 5)) == 2)
+
+    async def heal(c, now):
+        checked.append((c.id, len(reads)))
+        return False
+
+    async def stop_at_next_sweep(seconds):
+        sleeps.append(seconds)
+        raise asyncio.CancelledError
+
+    a._zigbee.is_device_responsive = read
+    a._heal_circuit_if_needed = heal
+    a._seconds_until_next_interval = lambda minutes: minutes * 60
+    monkeypatch.setattr(asyncio, "sleep", stop_at_next_sweep)
+    try:
+        asyncio.run(a._health_loop())
+    except asyncio.CancelledError:
+        pass
+    assert reads == [(i, 5) for i in ("bb:00", "aa:00", "dd:00", "cc:00", "bb:00", "cc:00")]
+    assert peak == 2
+    assert checked == [("bedroom", 6), ("bedroom_b", 6), ("kitchen", 6)]
+    assert sleeps == [900]
+
+
+def test_quiet_hours_start_while_disabling_smart_bulb_mode():
+    a, bedroom = app("bedroom")
+    del a._reset_and_reconnect_circuit
+    d = a._zigbee._devices_by_ieee[SWITCH]
+    d.state.properties["state"] = "ON"
+    writes = []
+    a._is_within_quiet_hours = lambda t: bool(writes)
+    a._zigbee.get_group_by_id = lambda group: d
+
+    async def write(device, key, value, **kwargs):
+        writes.append((key, value))
+        device.state.properties[key] = value
+        device.state.update.set()
+        device.state.update = asyncio.Event()
+
+    a._zigbee.set_property = write
+    assert not asyncio.run(a._reset_and_reconnect_circuit(bedroom, []))
+    assert writes == [("smartBulbMode", "Disabled"), ("smartBulbMode", "Smart Bulb Mode"), ("state", "ON")]

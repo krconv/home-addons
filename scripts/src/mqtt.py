@@ -17,6 +17,7 @@ from . import utils
 class MqttClient:
     _lock: asyncio.Lock = asyncio.Lock()
     _is_initialized: bool = False
+    connection_id: object | None = None
 
     def __init__(self, logger: logging.Logger, addon_config: dict):
         self.logger = logger
@@ -125,6 +126,7 @@ class MqttClient:
     def _on_connect(self, client, userdata, flags, error_code):
         """Callback for when client connects to broker."""
         if error_code == paho.mqtt.client.MQTT_ERR_SUCCESS:
+            self.connection_id = object()
             self._connected = True
             self.logger.info("Connected to MQTT broker")
             self._connect_event.set()
@@ -134,6 +136,7 @@ class MqttClient:
 
     def _on_disconnect(self, client, userdata, error_code):
         """Callback for when client disconnects from broker."""
+        self.connection_id = None
         self._connected = False
         if error_code != paho.mqtt.client.MQTT_ERR_SUCCESS:
             self.logger.warning(f"Unexpected disconnection from MQTT broker: {paho.mqtt.client.error_string(error_code)} ({error_code})")

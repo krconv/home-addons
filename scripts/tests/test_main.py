@@ -55,6 +55,18 @@ def _assert_lights_up(m):
     assert m._compute_health_sync() == (200, "connected\n")
 
 
+def test_watchdog_ready_before_lights_even_when_configured_last(manager):
+    manager.addon_config["apps"] = [{"name": name} for name in ("lights", "leds", "zigbee_watchdog")]
+    started = []
+
+    async def create(name, config):
+        started.append(name)
+
+    manager._create_app = create
+    asyncio.run(manager.initialize())
+    assert started == ["zigbee_watchdog", "lights", "leds"]
+
+
 def test_lights_starts_when_hvac_raises_in_init(manager, monkeypatch):
     monkeypatch.setattr(hvac_app, "HvacApp", BrokenHvac)
     asyncio.run(manager.initialize())

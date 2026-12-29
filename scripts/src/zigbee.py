@@ -86,6 +86,7 @@ class ZigBeeClient:
             await self._mqtt.initialize()
 
             self._devices_by_ieee = {}
+            self._inventory: dict[str, set[str]] = {}
             self._devices_ieees_by_friendly_name = {}
             self._groups_by_id = {}
 
@@ -127,10 +128,12 @@ class ZigBeeClient:
         def callback(topic: str, payload: str):
             try:
                 data = json.loads(payload)
+                inventory = set()
                 for device in data:
                     ieee = device.get("ieee_address")
                     if ieee:
                         ieee = normalize_ieee(ieee)
+                        inventory.add(ieee)
                         if ieee in self._devices_by_ieee:
                             for key, value in device.items():
                                 self._devices_by_ieee[ieee].base_topic = base_topic
@@ -147,6 +150,8 @@ class ZigBeeClient:
                         self._devices_ieees_by_friendly_name[
                             device["friendly_name"]
                         ] = ieee
+                # The registry retains device objects for listeners after they leave.
+                self._inventory[base_topic] = inventory
                 event.set()
             except json.JSONDecodeError as e:
                 self.logger.error(f"Error decoding JSON from {topic}: {e}")
@@ -256,6 +261,20 @@ class ZigBeeClient:
             self.logger.warning(f"Devices not on any bridge, skipping: {missing}")
         return [self._devices_by_ieee[ieee] for ieee in ieees if ieee in self._devices_by_ieee]
 
+    def probe_target(self, base: str, ieee: str) -> ZigBeeDevice | None:
+        """Only count misses if a reply on this topic would actually reach this device."""
+        device = self._devices_by_ieee.get(ieee)
+        if (ieee not in self._inventory.get(base, ()) or not device
+                or device.base_topic != base or not device.supported
+                or device.interviewing or not device.interview_completed
+                or not device.friendly_name or "/" in device.friendly_name
+                or self.get_device_by_friendly_name(device.friendly_name) is not device):
+            return None
+        if any(other is not device and other.friendly_name == device.friendly_name
+               for other in list(self._devices_by_ieee.values())):
+            return None
+        return device
+
     def get_device_by_friendly_name(self, friendly_name: str) -> ZigBeeDevice | None:
         """Get a ZigBee device by its friendly name."""
         ieee = self._devices_ieees_by_friendly_name.get(friendly_name)
@@ -328,9 +347,12 @@ class ZigBeeClient:
         value: typing.Any,
         *,
         transition: int = 0,
+        can_write: typing.Callable[[], bool] | None = None,
     ):
         """Set a property on a device and verify it was set correctly."""
         for _ in range(3):
+            if can_write is not None and not can_write():
+                return False
             update = device.state.update
             await self.set_property(device, property, value, transition=transition)
             for _ in range(10):
@@ -418,6 +440,8 @@ class ZigBeeClient:
 
             if await self._wait_for(update, 5):
                 return True
+            if timeout <= 5:
+                break
 
         self.logger.warning(
             f"Device {device.friendly_name} is unresponsive after {attempt} attempts"

@@ -61,8 +61,9 @@ class AppManager:
         for sig in [signal.SIGTERM, signal.SIGINT]:
             signal.signal(sig, self._signal_handler)
 
-        # Initialize enabled apps
-        for app_config in self.addon_config.get("apps", []):
+        # Lights takes its first switch sample as soon as it starts.
+        apps = self.addon_config.get("apps", [])
+        for app_config in sorted(apps, key=lambda a: a["name"] != "zigbee_watchdog"):
             if not app_config.get("enabled", True):
                 self.logger.info(f"Skipping disabled app: {app_config['name']}")
                 continue
