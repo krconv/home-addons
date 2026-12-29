@@ -38,7 +38,7 @@ def test_reconnect_restores_each_filter_once_before_retained_bridge_state(client
     broker.subscribe.reset_mock()
     broker.on_connect(broker, None, {}, 0)
     assert [c.args for c in broker.subscribe.call_args_list] == [(topic, 1), (f"{base}/+", 2)]
-    broker.on_message(broker, None, SimpleNamespace(topic=topic, payload=b'{"state":"online"}'))
+    broker.on_message(broker, None, SimpleNamespace(topic=topic, payload=b'{"state":"online"}', retain=True))
     callback.assert_called_once_with(topic, '{"state":"online"}')
     assert health.connection_id is client.connection_id and client.connection_id is not old
     assert health.bridge_session is not None
@@ -64,7 +64,7 @@ def test_reconnect_does_not_restore_removed_callbacks(client):
     client.subscribe("shared", second)
     client.unsubscribe("shared", first)
     broker.unsubscribe.assert_not_called()
-    broker.on_message(broker, None, SimpleNamespace(topic="shared", payload=b"ok"))
+    broker.on_message(broker, None, SimpleNamespace(topic="shared", payload=b"ok", retain=False))
     first.assert_not_called()
     second.assert_called_once()
     client.unsubscribe("shared", second)

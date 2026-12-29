@@ -4,6 +4,8 @@ import json
 import logging
 from types import SimpleNamespace
 
+import pytest
+
 from src import lights_app, zigbee, zigbee_watchdog
 from src.lights_app import LightCircuit, LightCircuitHealth, LightDevice, SwitchDevice
 
@@ -32,10 +34,9 @@ def client(*ieees):
 
 
 def app(circuit_id="kitchen"):
-    a = lights_app.LightsApp.__new__(lights_app.LightsApp)
-    a.logger = logging.getLogger("test")
+    a = lights_app.LightsApp(logging.getLogger("test"), {}, {})
     a._zigbee = client(BULB, SWITCH)
-    a._mqtt = SimpleNamespace(connection_id=object())
+    a._mqtt = SimpleNamespace(connection_id=object(), subscribe=lambda *args, **kwargs: None)
     a.resets = []
 
     async def reset(circuit, unresponsive, missing=()):
@@ -108,7 +109,8 @@ def test_health_checks_skip_a_degraded_network(monkeypatch):
     a._heal_circuit_if_needed = heal
     a._calculate_circuit_lighting = lambda c, now: (100, 3000)
     monkeypatch.setattr(zigbee_watchdog, "degraded", lambda base: base == "zigbee2mqtt-a")
-    asyncio.run(a._run_healthchecks(NOON))
+    asyncio.run(a._run_healthchecks("zigbee2mqtt-a", [circuit]))
+    asyncio.run(a._run_healthchecks("zigbee2mqtt-b", [other]))
     assert checked == ["porch"]
 
 
@@ -159,6 +161,7 @@ def test_live_failure_hints_coalesce_per_bridge_and_recheck_only_affected_circui
                     await asyncio.sleep(0)
                 log = subscriptions[f"{base}/bridge/logging"]
                 offline = subscriptions[f"{base}/+/availability"]
+                log(f"{base}/bridge/logging", failure.replace("'set'", "'get'").replace("dd:00", "cc:00"))
                 for _ in range(20):
                     log(f"{base}/bridge/logging", failure)
                     offline(f"{base}/bb:00/availability", '{"state":"offline"}')
@@ -249,7 +252,7 @@ def test_fresh_switch_reads_clear_a_delivery_hold_without_waiting_for_expiry(mon
     assert bridge.sample.timed_out == 1
 
 
-def test_startup_reads_bedrooms_first_and_confirms_before_any_repairs(monkeypatch):
+def test_startup_reads_bedrooms_first_and_confirms_before_repairs_on_each_bridge():
     a, _ = app()
     a._zigbee = client("aa:00", "bb:00", "cc:00", "dd:00")
     for d in a._zigbee._devices_by_ieee.values():
@@ -279,31 +282,47 @@ def test_startup_reads_bedrooms_first_and_confirms_before_any_repairs(monkeypatc
         checked.append((c.id, len(reads)))
         return False
 
-    async def stop_at_next_sweep(seconds):
-        sleeps.append(seconds)
-        raise asyncio.CancelledError
+    def next_interval(minutes):
+        sleeps.append(minutes * 60)
+        return minutes * 60
+
+    async def scenario():
+        task = asyncio.create_task(a._health_loop())
+        try:
+            async with asyncio.timeout(1):
+                while len(sleeps) != 2:
+                    await asyncio.sleep(0)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     a._zigbee.is_device_responsive = read
     a._heal_circuit_if_needed = heal
-    a._seconds_until_next_interval = lambda minutes: minutes * 60
-    monkeypatch.setattr(asyncio, "sleep", stop_at_next_sweep)
-    try:
-        asyncio.run(a._health_loop())
-    except asyncio.CancelledError:
-        pass
+    a._seconds_until_next_interval = next_interval
+    asyncio.run(scenario())
     assert reads == [(i, 5) for i in ("bb:00", "aa:00", "dd:00", "cc:00", "bb:00", "cc:00")]
     assert peak == 2
-    assert checked == [("bedroom", 6), ("bedroom_b", 6), ("kitchen", 6)]
-    assert sleeps == [900]
+    assert [entry for entry in checked if entry[0] != "bedroom_b"] == [("bedroom", 6), ("kitchen", 6)]
+    assert [name for name, _ in checked].count("bedroom_b") == 1
+    assert sleeps == [900, 900]
 
 
-def test_quiet_hours_start_while_disabling_smart_bulb_mode():
+@pytest.mark.parametrize("stop", ["quiet", "bridge"])
+def test_early_check_cannot_turn_off_after_quiet_hours_or_bridge_hold_begin(monkeypatch, stop):
     a, bedroom = app("bedroom")
     del a._reset_and_reconnect_circuit
     d = a._zigbee._devices_by_ieee[SWITCH]
     d.state.properties["state"] = "ON"
     writes = []
-    a._is_within_quiet_hours = lambda t: bool(writes)
+    d.model_id = "VZM31-SN"
+    a._healing_circuits, a._sync_tasks = set(), {}
+    a._is_within_quiet_hours = lambda t: stop == "quiet" and bool(writes)
+    monkeypatch.setattr(zigbee_watchdog, "degraded", lambda base: stop == "bridge" and bool(writes))
+
+    async def read(device, timeout):
+        return True
+
+    a._zigbee.is_device_responsive = read
     a._zigbee.get_group_by_id = lambda group: d
 
     async def write(device, key, value, **kwargs):
@@ -313,5 +332,8 @@ def test_quiet_hours_start_while_disabling_smart_bulb_mode():
         device.state.update = asyncio.Event()
 
     a._zigbee.set_property = write
-    assert not asyncio.run(a._reset_and_reconnect_circuit(bedroom, []))
+    asyncio.run(a._run_healthchecks("zigbee2mqtt-a", [bedroom], {bedroom.id}))
     assert writes == [("smartBulbMode", "Disabled"), ("smartBulbMode", "Smart Bulb Mode"), ("state", "ON")]
+    writes.clear()
+    assert not asyncio.run(a._reset_and_reconnect_circuit(circuit("shared", SWITCH), []))
+    assert not writes

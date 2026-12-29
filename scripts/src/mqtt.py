@@ -47,6 +47,7 @@ class MqttClient:
             self._client = paho.mqtt.client.Client()
             self._subscription_lock = threading.RLock()
             self._callbacks: dict[str, dict[typing.Callable, int]] = {}
+            self._live_only: set[tuple[str, typing.Callable]] = set()
             self._connected = False
             self._connect_event = asyncio.Event()
 
@@ -78,7 +79,7 @@ class MqttClient:
             raise ConnectionError(f"Failed to publish to MQTT topic {topic}: {paho.mqtt.client.error_string(error_code)} ({error_code})")
 
     def subscribe(
-        self, topic: str, callback: typing.Callable[[str, str], None], qos: int = 0
+        self, topic: str, callback: typing.Callable[[str, str], None], qos: int = 0, *, live_only: bool = False
     ):
         self.logger.debug(f"Subscribing to MQTT topic {topic}")
         with self._subscription_lock:
@@ -87,6 +88,10 @@ class MqttClient:
             if self._connected and max(updated.values()) != max(callbacks.values(), default=-1):
                 self._subscribe(topic, max(updated.values()))
             self._callbacks[topic] = updated
+            if live_only:
+                self._live_only.add((topic, callback))
+            else:
+                self._live_only.discard((topic, callback))
 
     def _subscribe(self, topic: str, qos: int):
         error_code, _ = self._client.subscribe(topic, qos)
@@ -101,6 +106,7 @@ class MqttClient:
             callbacks = self._callbacks.get(topic, {})
             if callback not in callbacks:
                 return
+            self._live_only.discard((topic, callback))
             remaining = callbacks.copy()
             del remaining[callback]
             if remaining:
@@ -151,9 +157,12 @@ class MqttClient:
 
         with self._subscription_lock:
             subscriptions = self._callbacks.copy()
+            skip = self._live_only.copy() if msg.retain else set()
         for pattern, callbacks in subscriptions.items():
             if paho.mqtt.client.topic_matches_sub(pattern, topic):
                 for callback in callbacks:
+                    if (pattern, callback) in skip:
+                        continue
                     try:
                         callback(topic, payload)
                     except Exception:

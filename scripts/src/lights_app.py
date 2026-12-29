@@ -113,13 +113,13 @@ class LightsApp:
     _mqtt: mqtt.MqttClient
     _config: LightsConfig
     _lighting_lock: asyncio.Lock = asyncio.Lock()
-    _health_lock: asyncio.Lock = asyncio.Lock()
 
     def __init__(self, logger: logging.Logger, addon_config: dict, app_config: dict):
         self.logger = logger
         self.addon_config = addon_config
         self.app_config = app_config
         self._last_sent: dict[str, tuple[int, int]] = {}
+        self._last_reset: dict[str, float] = {}
 
     async def initialize(self) -> None:
         """Initialize the app and its components."""
@@ -434,12 +434,69 @@ class LightsApp:
             await asyncio.sleep(self._seconds_until_next_interval(5))
 
     async def _health_loop(self):
-        """Check on startup, then at each 15-minute mark."""
+        by_base: dict[str, list[LightCircuit]] = {}
+        for circuit in sorted(self._config.circuits, key=self._is_bedroom, reverse=True):
+            by_base.setdefault(self._base_topic(circuit), []).append(circuit)
+        await asyncio.gather(*(self._bridge_health_loop(base, batch) for base, batch in by_base.items()))
+
+    async def _bridge_health_loop(self, base: str, circuits: list[LightCircuit]):
+        """One owner per bridge. At most one early sweep between scheduled sweeps."""
+        loop = asyncio.get_running_loop()
+        wake = asyncio.Event()
+        affected: set[str] = set()
+        listening = False
+
+        def hint(name: str):
+            if not listening:
+                return
+            device = self._zigbee.get_device_by_friendly_name(name)
+            if not device or device.base_topic != base:
+                return
+            ieee = zigbee.normalize_ieee(device.ieee_address)
+            for circuit in circuits:
+                if any(d.ieee == ieee for d in [*circuit.switches, *circuit.lights]):
+                    affected.add(circuit.id)
+                    wake.set()
+
+        def on_failure(topic: str, payload: str):
+            try:
+                data = json.loads(payload)
+            except ValueError:
+                data = payload
+            if topic.endswith("/availability"):
+                state = data.get("state") if isinstance(data, dict) else data
+                if state == "offline":
+                    loop.call_soon_threadsafe(hint, topic.split("/")[1])
+            elif isinstance(data, dict) and data.get("level") == "error":
+                message = str(data.get("message", ""))
+                # Our own /get probes must not schedule their own follow-up.
+                if message.startswith("Publish 'set'") and (name := zigbee_watchdog.failed_device(message)):
+                    loop.call_soon_threadsafe(hint, name)
+
+        for topic in (f"{base}/bridge/logging", f"{base}/+/availability"):
+            try:
+                self._mqtt.subscribe(topic, on_failure, live_only=True)
+            except ConnectionError:
+                self.logger.exception(f"Cannot listen for early checks on {topic}")
         while True:
             try:
-                await self._run_healthchecks(datetime.datetime.now())
-            except Exception as e:
-                self.logger.error(f"Error in health check loop: {e}")
+                await self._run_healthchecks(base, circuits)
+                wake.clear()
+                affected.clear()
+                listening = True
+                deadline = loop.time() + self._seconds_until_next_interval(15)
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await wake.wait()
+                        await asyncio.sleep(60)
+                except TimeoutError:
+                    continue
+                listening = False
+                await self._run_healthchecks(base, circuits, affected)
+            except Exception:
+                self.logger.exception(f"Health checks failed on {base}")
+            finally:
+                listening = False
             await asyncio.sleep(self._seconds_until_next_interval(15))
 
     def _seconds_until_next_interval(self, minutes_interval: int) -> float:
@@ -494,8 +551,8 @@ class LightsApp:
             if tasks:
                 await asyncio.gather(*tasks)
 
-    async def _check_switches(self, base: str, circuits: list[LightCircuit]) -> set[str] | None:
-        """Read each hardwired switch at most twice. None defers this bridge's sweep."""
+    async def _check_switches(self, base: str, circuits: list[LightCircuit]) -> tuple[set[str], set[str]] | None:
+        """Return answered and timed-out switches. None defers this bridge's sweep."""
         def current_session():
             return zigbee_watchdog.probe_session(base, self._mqtt.connection_id)
 
@@ -527,8 +584,8 @@ class LightsApp:
                     return True
                 try:
                     return await self._zigbee.is_device_responsive(device, timeout=5)
-                except Exception as e:
-                    self.logger.warning(f"Cannot check {device.friendly_name}: {e}")
+                except Exception:
+                    self.logger.exception(f"Cannot check {device.friendly_name}")
                     return None
 
         first = dict(zip(targets, await asyncio.gather(*(read(i) for i in targets))))
@@ -552,48 +609,38 @@ class LightsApp:
         sample = zigbee_watchdog.SwitchSample(started, len(groups), failed, unknown)
         zigbee_watchdog.observe(base, session, sample)
         self.logger.info(f"{base}: {failed}/{len(groups)} circuits timed out, {unknown} unknown")
-        return timed_out
+        return answered, timed_out
 
-    async def _run_healthchecks(self, now: datetime.datetime) -> None:
-        if self._health_lock.locked():
+    async def _run_healthchecks(
+        self, base: str, circuits: list[LightCircuit], affected: set[str] | None = None
+    ) -> None:
+        # Even an early check needs the full bridge denominator.
+        sample = await self._check_switches(base, circuits)
+        if sample is None:
             return
-        async with self._health_lock:
-            self.logger.info("Running health checks for all circuits")
-            circuits = sorted(self._config.circuits, key=self._is_bedroom, reverse=True)
-            by_base: dict[str, list[LightCircuit]] = {}
-            for circuit in circuits:
-                by_base.setdefault(self._base_topic(circuit), []).append(circuit)
-            # Never queue the second bridge's bedroom reads behind a lengthy reset.
-            checks = await asyncio.gather(*(self._check_switches(base, batch)
-                                            for base, batch in by_base.items()))
-            misses = dict(zip(by_base, checks))
-            for circuit in circuits:
-                base = self._base_topic(circuit)
-                failed = misses[base]
-                if failed is None or zigbee_watchdog.degraded(base) or circuit.hardwired & failed:
-                    self.logger.info(f"Skipping {circuit.friendly_name}: bridge or switch unavailable")
-                    continue
-                # Block switch-state reconciles and scheduled lighting updates
-                # while a circuit is being checked/healed: the heal path
-                # power-cycles switches, which would otherwise look like
-                # mismatches and trigger competing commands.
-                self._healing_circuits.add(circuit.id)
-                self._cancel_pending_sync(circuit)
-                try:
-                    if await self._heal_circuit_if_needed(circuit, now):
-                        # After a repair, quickly bring lights back to the desired state
-                        nightlight = self._nightlight_for(circuit)
-                        if nightlight is not None:
-                            await self._apply_nightlight(circuit, nightlight)
-                        else:
-                            brightness, temperature = self._calculate_circuit_lighting(circuit, now)
-                            await self._update_circuit_lighting(
-                                circuit, brightness, temperature, 1
-                            )
-                except Exception:
-                    self.logger.exception(f"Health check failed for {circuit.friendly_name}")
-                finally:
-                    self._healing_circuits.discard(circuit.id)
+        answered, failed = sample
+        for circuit in circuits:
+            if affected is not None and (circuit.id not in affected or not circuit.hardwired
+                                         or not circuit.hardwired <= answered):
+                continue
+            if zigbee_watchdog.degraded(base) or circuit.hardwired & failed:
+                self.logger.info(f"Skipping {circuit.friendly_name}: bridge or switch unavailable")
+                continue
+            # A power cycle looks like a switch mismatch to the sync loop.
+            self._healing_circuits.add(circuit.id)
+            self._cancel_pending_sync(circuit)
+            try:
+                if await self._heal_circuit_if_needed(circuit, datetime.datetime.now()):
+                    nightlight = self._nightlight_for(circuit)
+                    if nightlight is not None:
+                        await self._apply_nightlight(circuit, nightlight)
+                    else:
+                        brightness, temperature = self._calculate_circuit_lighting(circuit, datetime.datetime.now())
+                        await self._update_circuit_lighting(circuit, brightness, temperature, 1)
+            except Exception:
+                self.logger.exception(f"Health check failed for {circuit.friendly_name}")
+            finally:
+                self._healing_circuits.discard(circuit.id)
 
     def _calculate_circuit_lighting(
         self, circuit: LightCircuit, now: datetime.datetime
@@ -746,8 +793,11 @@ class LightsApp:
     async def _heal_circuit_if_needed(
         self, circuit: LightCircuit, now: datetime.datetime
     ) -> bool:
+        base = self._base_topic(circuit)
+        session = zigbee_watchdog.probe_session(base, self._mqtt.connection_id)
         health = await self._get_circuit_health(circuit)
-        if health.is_healthy:
+        if (health.is_healthy or session is None
+                or session is not zigbee_watchdog.probe_session(base, self._mqtt.connection_id)):
             return False
         # The check's own failed reads can be what shows the whole network is in trouble; a
         # power-cycle can't fix that and adds traffic to a network that is already struggling.
@@ -859,7 +909,10 @@ class LightsApp:
                     and not (self._is_bedroom(circuit)
                              and self._is_within_quiet_hours(datetime.datetime.now().time())))
 
-        if not can_reset():
+        # An early pass and the aligned sweep can be only seconds apart.
+        now = time.monotonic()
+        if not can_reset() or any(now - self._last_reset[ieee] < 900
+                                  for ieee in circuit.hardwired if ieee in self._last_reset):
             return False
         hardwired_switches = self._zigbee.get_devices_by_ieee(
             [s.ieee for s in circuit.switches if s.type == "hardwired"]
@@ -875,6 +928,8 @@ class LightsApp:
             return False
 
         initial_state = hardwired_switches[0].state.properties["state"]
+        for ieee in circuit.hardwired:
+            self._last_reset[ieee] = now
         self.logger.info(
             f"Captured initial state for {circuit.friendly_name}: {initial_state}"
         )
