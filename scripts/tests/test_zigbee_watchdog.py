@@ -219,6 +219,20 @@ def test_failed_device_names_the_target():
     assert failed_device("Entity 'West Bathroom Ceiling Light B' is unknown") is None
 
 
+def test_one_unplugged_switch_and_its_six_bulbs_do_not_degrade_bridge(app):
+    run(app.initialize())
+    base = "zigbee2mqtt-a"
+    targets = ["Main Bedroom Switch", *(f"Main Bedroom Ceiling Light {s}" for s in "ABCDEF")]
+    for target in targets:
+        log(app, base, overflow(target))
+
+    run(app.check(app.networks[0]))
+
+    state = [p for t, p in app.fake_mqtt.published if t == f"scripts/zigbee_watchdog/{base}"][-1]
+    assert (zigbee_watchdog.degraded(base), state["problem"], app.calls) == (False, False, [])
+    assert state["devices_failing_10m"] == 7
+
+
 def test_many_unreachable_devices_degrade_without_healing(app):
     run(app.initialize())
     for i in range(DEVICES_FAILING_TO_DEGRADE - 1):
