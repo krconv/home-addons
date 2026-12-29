@@ -1,11 +1,10 @@
 import asyncio
-import datetime
 import json
 import logging
 import os
-import re
 import subprocess
 import tempfile
+import threading
 import typing
 
 import paho.mqtt.client
@@ -17,6 +16,7 @@ from . import utils
 class MqttClient:
     _lock: asyncio.Lock = asyncio.Lock()
     _is_initialized: bool = False
+    connection_id: object | None = None
 
     def __init__(self, logger: logging.Logger, addon_config: dict):
         self.logger = logger
@@ -45,9 +45,9 @@ class MqttClient:
 
             self.logger.info("Initializing MQTT client")
             self._client = paho.mqtt.client.Client()
-            self._callbacks: list[
-                tuple[str, re.Pattern, typing.Callable[[str, str], None]]
-            ] = []
+            self._subscription_lock = threading.RLock()
+            self._callbacks: dict[str, dict[typing.Callable, int]] = {}
+            self._live_only: set[tuple[str, typing.Callable]] = set()
             self._connected = False
             self._connect_event = asyncio.Event()
 
@@ -65,7 +65,7 @@ class MqttClient:
             # Wait for connection to be established (timeout after 10 seconds)
             try:
                 await asyncio.wait_for(self._connect_event.wait(), 10)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 self.logger.error("Failed to connect to MQTT broker within timeout")
                 raise ConnectionError("MQTT connection timeout")
 
@@ -76,56 +76,62 @@ class MqttClient:
 
         error_code, _ = self._client.publish(topic, json.dumps(payload), qos, retain)
         if error_code != paho.mqtt.client.MQTT_ERR_SUCCESS:
-            raise Exception(f"Failed to publish to MQTT topic {topic}: {paho.mqtt.client.error_string(error_code)} ({error_code})")
+            raise ConnectionError(f"Failed to publish to MQTT topic {topic}: {paho.mqtt.client.error_string(error_code)} ({error_code})")
 
     def subscribe(
-        self, topic: str, callback: typing.Callable[[str, str], None], qos: int = 0
+        self, topic: str, callback: typing.Callable[[str, str], None], qos: int = 0, *, live_only: bool = False
     ):
         self.logger.debug(f"Subscribing to MQTT topic {topic}")
-        is_already_subscribed = any(
-            topic == existing_topic for existing_topic, _, _ in self._callbacks
-        )
+        with self._subscription_lock:
+            callbacks = self._callbacks.get(topic, {})
+            updated = {**callbacks, callback: qos}
+            if self._connected and max(updated.values()) != max(callbacks.values(), default=-1):
+                self._subscribe(topic, max(updated.values()))
+            self._callbacks[topic] = updated
+            if live_only:
+                self._live_only.add((topic, callback))
+            else:
+                self._live_only.discard((topic, callback))
 
-        if not is_already_subscribed:
-            error_code, _ = self._client.subscribe(topic, qos)
-
-            if error_code != paho.mqtt.client.MQTT_ERR_SUCCESS:
-                raise Exception(
-                    f"Failed to subscribe to MQTT topic {topic}: {paho.mqtt.client.error_string(error_code)} ({error_code})"
-                )
-
-        self._callbacks.append((topic, self._convert_topic_to_regex(topic), callback))
+    def _subscribe(self, topic: str, qos: int):
+        error_code, _ = self._client.subscribe(topic, qos)
+        if error_code != paho.mqtt.client.MQTT_ERR_SUCCESS:
+            raise ConnectionError(f"Failed to subscribe to {topic}: {paho.mqtt.client.error_string(error_code)}")
 
     def unsubscribe(self, topic: str, callback: typing.Callable[[str, str], None]):
         """Unsubscribe from MQTT topic."""
         self.logger.debug(f"Unsubscribing from MQTT topic {topic}")
 
-        matching_callbacks = [
-            c for c in self._callbacks if c[0] == topic and c[1] == callback
-        ]
-        is_last_subscription = not any(
-            c[0] == topic and c not in matching_callbacks for c in self._callbacks
-        )
-        if is_last_subscription:
-            error_code, _ = self._client.unsubscribe(topic)
-            if error_code != paho.mqtt.client.MQTT_ERR_SUCCESS:
-                raise Exception(
-                    f"Failed to unsubscribe from MQTT topic {topic}: {paho.mqtt.client.error_string(error_code)} ({error_code})"
-                )
-
-        for c in matching_callbacks:
-            self._callbacks.remove(c)
-
-    def _convert_topic_to_regex(self, topic: str) -> re.Pattern:
-        topic = re.escape(topic)
-        topic = topic.replace(r"\+", r"[^/]+")
-        topic = topic.replace(r"\#", r".+")
-        return re.compile(f"^{topic}$")
+        with self._subscription_lock:
+            callbacks = self._callbacks.get(topic, {})
+            if callback not in callbacks:
+                return
+            self._live_only.discard((topic, callback))
+            remaining = callbacks.copy()
+            del remaining[callback]
+            if remaining:
+                self._callbacks[topic] = remaining
+                if self._connected and max(remaining.values()) < max(callbacks.values()):
+                    self._subscribe(topic, max(remaining.values()))
+            else:
+                del self._callbacks[topic]
+                if self._connected:
+                    error_code, _ = self._client.unsubscribe(topic)
+                    if error_code != paho.mqtt.client.MQTT_ERR_SUCCESS:
+                        raise ConnectionError(f"Failed to unsubscribe from {topic}: {error_code}")
 
     def _on_connect(self, client, userdata, flags, error_code):
         """Callback for when client connects to broker."""
         if error_code == paho.mqtt.client.MQTT_ERR_SUCCESS:
-            self._connected = True
+            with self._subscription_lock:
+                self.connection_id = object()
+                self._connected = True
+                # Paho starts a clean session. Recreate filters, not their callbacks.
+                for topic, callbacks in self._callbacks.items():
+                    try:
+                        self._subscribe(topic, max(callbacks.values()))
+                    except ConnectionError as e:
+                        self.logger.error(str(e))
             self.logger.info("Connected to MQTT broker")
             self._connect_event.set()
         else:
@@ -134,6 +140,7 @@ class MqttClient:
 
     def _on_disconnect(self, client, userdata, error_code):
         """Callback for when client disconnects from broker."""
+        self.connection_id = None
         self._connected = False
         if error_code != paho.mqtt.client.MQTT_ERR_SUCCESS:
             self.logger.warning(f"Unexpected disconnection from MQTT broker: {paho.mqtt.client.error_string(error_code)} ({error_code})")
@@ -148,12 +155,18 @@ class MqttClient:
 
         self.logger.debug(f"Received MQTT message on {topic}: {payload}")
 
-        for _, pattern, callback in self._callbacks:
-            if pattern.match(topic):
-                try:
-                    callback(topic, payload)
-                except Exception as e:
-                    self.logger.error(f"Error in callback for topic {topic}: {e}")
+        with self._subscription_lock:
+            subscriptions = self._callbacks.copy()
+            skip = self._live_only.copy() if msg.retain else set()
+        for pattern, callbacks in subscriptions.items():
+            if paho.mqtt.client.topic_matches_sub(pattern, topic):
+                for callback in callbacks:
+                    if (pattern, callback) in skip:
+                        continue
+                    try:
+                        callback(topic, payload)
+                    except Exception:
+                        self.logger.exception(f"Error in callback for topic {topic}")
 
     @property
     def is_connected(self) -> bool:

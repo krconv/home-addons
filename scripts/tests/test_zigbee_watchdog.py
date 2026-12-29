@@ -5,7 +5,7 @@ import logging
 import pytest
 
 from src import zigbee, zigbee_watchdog
-from src.zigbee_watchdog import (DEVICE_FAILURE_WINDOW_S, DEVICES_FAILING_TO_DEGRADE,
+from src.zigbee_watchdog import (DEVICE_FAILURE_WINDOW_S, SWITCH_SAMPLE_MAX_AGE_S, SwitchSample,
                                  ERRORS_TO_SUSPECT, MAX_HEALS_PER_HOUR, OFFLINE_HEAL_S, SETTLE_S,
                                  Health, ZigbeeWatchdogApp, default_networks, failed_device,
                                  is_coordinator_timeout)
@@ -25,6 +25,8 @@ class Clock:
 
 
 class FakeMqtt:
+    connection_id = object()
+
     def __init__(self):
         self.subs, self.published = {}, []
 
@@ -219,19 +221,62 @@ def test_failed_device_names_the_target():
     assert failed_device("Entity 'West Bathroom Ceiling Light B' is unknown") is None
 
 
-def test_many_unreachable_devices_degrade_without_healing(app):
+def test_one_unplugged_switch_and_its_six_bulbs_do_not_degrade_bridge(app):
     run(app.initialize())
-    for i in range(DEVICES_FAILING_TO_DEGRADE - 1):
-        log(app, "zigbee2mqtt-a", overflow(f"Switch {i}"))
-        log(app, "zigbee2mqtt-a", overflow(f"Switch {i}"))
-    assert not zigbee_watchdog.degraded("zigbee2mqtt-a")
+    base = "zigbee2mqtt-a"
+    targets = ["Main Bedroom Switch", *(f"Main Bedroom Ceiling Light {s}" for s in "ABCDEF")]
+    for target in targets:
+        log(app, base, overflow(target))
 
-    log(app, "zigbee2mqtt-a", overflow("One more"))
-    assert zigbee_watchdog.degraded("zigbee2mqtt-a")
+    run(app.check(app.networks[0]))
+
+    state = [p for t, p in app.fake_mqtt.published if t == f"scripts/zigbee_watchdog/{base}"][-1]
+    assert (zigbee_watchdog.degraded(base), state["problem"], app.calls) == (False, False, [])
+    assert state["devices_failing_10m"] == 7
+
+    app.clock.t += DEVICE_FAILURE_WINDOW_S + 1
+    assert app.health[base].failing_devices(app.clock()) == 0
+
+
+@pytest.mark.parametrize("total,failed,hold", [(1, 1, False), (2, 1, False), (4, 2, True),
+                                               (5, 2, False), (5, 3, True)])
+def test_only_fresh_independent_timeouts_hold_traffic(app, total, failed, hold):
+    run(app.initialize())
+    base = "zigbee2mqtt-a"
+    connection = app.fake_mqtt.connection_id
+    assert zigbee_watchdog.probe_session(base, connection) is None
+    app.fake_mqtt.subs[f"{base}/bridge/state"]("t", "online")
+    session = zigbee_watchdog.probe_session(base, connection)
+    sample = SwitchSample(app.clock(), total, failed, total - failed)
+    zigbee_watchdog.observe(base, session, sample)
+    assert zigbee_watchdog.degraded(base) is hold
     assert not zigbee_watchdog.degraded("zigbee2mqtt-b")
     run(app.check(app.networks[0]))
     assert app.calls == []
-    assert app.fake_mqtt.published[-1][1]["status"] == "devices unreachable"
+    state = app.fake_mqtt.published[-1][1]
+    assert state["problem"] is hold
+    assert state["circuits_unknown"] == total - failed
+    assert zigbee_watchdog.probe_session(base, connection) is session
+    app.clock.t += SWITCH_SAMPLE_MAX_AGE_S
+    assert not zigbee_watchdog.degraded(base)
 
-    app.clock.t += DEVICE_FAILURE_WINDOW_S + 1
-    assert not zigbee_watchdog.degraded("zigbee2mqtt-a")
+
+def test_switch_evidence_does_not_cross_a_bridge_or_broker_restart(app):
+    run(app.initialize())
+    base = "zigbee2mqtt-a"
+    state = app.fake_mqtt.subs[f"{base}/bridge/state"]
+    state("t", "online")
+    session = zigbee_watchdog.probe_session(base, app.fake_mqtt.connection_id)
+    sample = SwitchSample(app.clock(), 2, 2, 0)
+    zigbee_watchdog.observe(base, session, sample)
+    assert zigbee_watchdog.degraded(base)
+    state("t", "offline")
+    assert zigbee_watchdog.degraded(base)
+    state("t", "online")
+    zigbee_watchdog.observe(base, session, sample)
+    assert not zigbee_watchdog.degraded(base)
+    session = zigbee_watchdog.probe_session(base, app.fake_mqtt.connection_id)
+    assert session is not None
+    app.fake_mqtt.connection_id = object()
+    zigbee_watchdog.observe(base, session, sample)
+    assert not zigbee_watchdog.degraded(base)

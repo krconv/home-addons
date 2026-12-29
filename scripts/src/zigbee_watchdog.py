@@ -20,9 +20,8 @@ Heals are capped per hour; past the cap the app stops and tells Kodey's phone in
 restart loop hides a cause a restart can't fix. Each network gets a "Zigbee Network <X>"
 problem sensor in Home Assistant. While a network is unhealthy or settling, `degraded(base)` is
 true, and the LED and lights apps hold that network's writes and repairs so they don't pile onto
-a struggling radio. Besides coordinator timeouts, a network is degraded while many different
-devices fail to receive messages at once: that is the network, not the devices, and restarting
-won't help, so it only holds traffic.
+a struggling radio. Widespread switch timeouts hold traffic but never trigger a restart.
+Delivery errors name devices, not independent circuits, so they are diagnostics only.
 """
 from __future__ import annotations
 
@@ -53,7 +52,7 @@ FAILED_DEVICE = re.compile(r"(?: to| of| configure) '([^']+)'")
 ERROR_WINDOW_S = 120
 ERRORS_TO_SUSPECT = 5
 DEVICE_FAILURE_WINDOW_S = 600
-DEVICES_FAILING_TO_DEGRADE = 6
+SWITCH_SAMPLE_MAX_AGE_S = 600
 OFFLINE_HEAL_S = 180
 PROBE_DEVICES = 3
 PROBE_TIMEOUT_S = 30
@@ -75,6 +74,24 @@ def degraded(base_topic: str) -> bool:
     """True while the network is unhealthy or settling after a heal; other apps should hold
     non-essential traffic to it. False when the watchdog isn't running."""
     return bool(_instance and _instance.is_degraded(base_topic))
+
+
+def probe_session(base: str, connection_id: object | None) -> object | None:
+    """A delivery hold must allow fresh reads, but not across bridge or MQTT restarts."""
+    h = _instance and _instance.health.get(base)
+    if not h:
+        return connection_id
+    if connection_id is None or connection_id is not h.connection_id or not h.can_probe(_instance._clock()):
+        return None
+    return h.bridge_session
+
+
+def observe(base: str, session: object, sample: SwitchSample) -> None:
+    if not _instance or session is None or probe_session(base, _instance._mqtt.connection_id) is not session:
+        return
+    h = _instance.health.get(base)
+    if h and (not h.sample or h.sample.started <= sample.started):
+        h.sample = sample
 
 
 def is_coordinator_timeout(message: str) -> bool:
@@ -113,6 +130,18 @@ def default_networks(base_topics: list[str], repository: str = "2d7b3298") -> li
     return networks
 
 
+@dataclass(frozen=True)
+class SwitchSample:
+    started: float
+    total: int
+    timed_out: int
+    unknown: int
+
+    def widespread(self, now: float) -> bool:
+        return (0 <= now - self.started < SWITCH_SAMPLE_MAX_AGE_S
+                and self.timed_out >= 2 and self.timed_out * 2 >= self.total)
+
+
 @dataclass
 class Health:
     """One network's state; the decisions are pure so tests can drive them with a fake clock."""
@@ -121,6 +150,9 @@ class Health:
     failing: dict = field(default_factory=dict)  # device name -> last delivery failure
     heals: deque = field(default_factory=deque)
     bridge_online: bool = True
+    connection_id: object | None = None
+    bridge_session: object | None = None
+    sample: SwitchSample | None = None
     offline_since: Optional[float] = None
     settling_until: float = 0.0
     healing: bool = False
@@ -141,7 +173,11 @@ class Health:
         self.failing = {d: t for d, t in self.failing.items() if t >= now - DEVICE_FAILURE_WINDOW_S}
         return len(self.failing)
 
-    def bridge_state(self, online: bool, now: float) -> None:
+    def bridge_state(self, online: bool, now: float, connection_id: object | None = None) -> None:
+        if not online or not self.bridge_online or self.connection_id is not connection_id:
+            self.sample = None
+            self.bridge_session = object() if online else None
+        self.connection_id = connection_id
         self.bridge_online = online
         self.offline_since = None if online else (self.offline_since or now)
 
@@ -164,11 +200,14 @@ class Health:
         return len(self.heals) < MAX_HEALS_PER_HOUR
 
     def struggling(self, now: float) -> bool:
-        return self.failing_devices(now) >= DEVICES_FAILING_TO_DEGRADE
+        return self.sample is not None and self.sample.widespread(now)
+
+    def can_probe(self, now: float) -> bool:
+        return (self.bridge_online and not self.gave_up and not self.healing
+                and now >= self.settling_until and not self.suspect(now))
 
     def degraded(self, now: float) -> bool:
-        return (self.healing or now < self.settling_until or len(self.errors) >= ERRORS_TO_SUSPECT
-                or self.struggling(now))
+        return not self.can_probe(now) or self.struggling(now)
 
     def healed(self, now: float, reason: str) -> None:
         self.heals.append(now)
@@ -241,7 +280,7 @@ class ZigbeeWatchdogApp:
                 state = json.loads(payload).get("state")
             except (TypeError, ValueError, AttributeError):
                 state = payload.strip()
-            self.health[n.base_topic].bridge_state(state == "online", self._clock())
+            self.health[n.base_topic].bridge_state(state == "online", self._clock(), self._mqtt.connection_id)
         return callback
 
     # Loop.
@@ -351,6 +390,7 @@ class ZigbeeWatchdogApp:
     def _publish_state(self, n: Network) -> None:
         h, now = self.health[n.base_topic], self._clock()
         h._trim(now)
+        sample = h.sample
         self._mqtt.publish(self._state_topic(n), {
             "problem": (h.healing or h.gave_up or not h.bridge_online or len(h.errors) >= ERRORS_TO_SUSPECT
                         or h.struggling(now)),
@@ -361,6 +401,10 @@ class ZigbeeWatchdogApp:
                        "devices unreachable" if h.struggling(now) else "ok"),
             "coordinator_timeouts_2m": len(h.errors),
             "devices_failing_10m": h.failing_devices(now),
+            "circuits": sample.total if sample else None,
+            "circuits_timed_out": sample.timed_out if sample else None,
+            "circuits_unknown": sample.unknown if sample else None,
+            "sample_age_s": round(now - sample.started) if sample else None,
             "restarts_last_hour": len(h.heals),
             "last_restart_reason": h.last_reason or None,
             "last_restart_minutes_ago": None if h.last_heal is None else round((now - h.last_heal) / 60),
